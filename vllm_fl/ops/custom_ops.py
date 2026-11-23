@@ -106,9 +106,10 @@ def register_oot_ops(whitelist: Optional[List[str]] = None) -> None:
             logger.debug(f"Skipping '{op_name}': use_flaggems_op returned False")
             continue
 
-        op_cls, registration_name = OOT_OPS[op_name]
+        op_cls, registration_name = OOT_OPS[op_name] # OOT_OPS 里有 "rms_norm": (RMSNormFL, "RMSNorm")
         logger.info(f"Registering oot op: {op_name} as '{registration_name}'")
         if issubclass(op_cls, PluggableLayer):
+            # 调用 PluggableLayer.register_oot(...) 完成替换
             PluggableLayer.register_oot(_decorated_layer_cls=op_cls, name=registration_name)
         else:
             CustomOp.register_oot(_decorated_op_cls=op_cls, name=registration_name)

@@ -241,7 +241,7 @@ class WorkerFL(WorkerBase):
         from vllm_fl.attention.utils import patch_mm_encoder_attention
         patch_mm_encoder_attention()
 
-        register_oot_ops()
+        register_oot_ops() # 注册 OOT 操作
 
         if fl_envs.USE_FLAGGEMS:
             import flag_gems

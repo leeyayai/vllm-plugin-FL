@@ -30,7 +30,7 @@ def rms_norm_flaggems(
     from flag_gems.modules.normalization import gems_rms_forward
 
     # Get weight and epsilon from obj
-    weight = obj.weight
-    epsilon = obj.variance_epsilon
+    weight = obj.weight # # 从 vLLM 层对象上取
+    epsilon = obj.variance_epsilon # # 注意是 variance_epsilon，不是 eps
 
-    return gems_rms_forward(x, residual, weight, epsilon)
+    return gems_rms_forward(x, residual, weight, epsilon) # 

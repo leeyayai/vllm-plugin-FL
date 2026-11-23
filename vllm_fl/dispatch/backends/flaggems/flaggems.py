@@ -89,7 +89,7 @@ class FlagGemsBackend(Backend):
 
         return gelu_and_mul_flaggems(obj, x)
 
-    def rms_norm(
+    def rms_norm( #
         self,
         obj,
         x: torch.Tensor,
@@ -107,9 +107,9 @@ class FlagGemsBackend(Backend):
             Normalized tensor, or tuple of (normalized, residual) if residual is provided
         """
         from .impl.normalization import rms_norm_flaggems
+        #惰性 import 后转发给 rms_norm_flaggems(obj, x, residual)。is_available() 就是 import flag_gems 探活
 
-        return rms_norm_flaggems(obj, x, residual)
-
+        return rms_norm_flaggems(obj, x, residual) 
     def rotary_embedding(
         self,
         obj,
@@ -176,14 +176,17 @@ class FlagGemsBackend(Backend):
         if use_sparse:
             raise ValueError("use_sparse=True requires use_mla=True.")
 
-        use_flaggems_attn = os.environ.get(
+        #  # 从环境变量中获取是否使用 FlagGems 注意力后端
+        use_flaggems_attn = os.environ.get( 
             "VLLM_FL_USE_FLAGGEMS_ATTN", "0"
         ).lower() in ("1", "true", "yes")
 
+        #  # 如果环境变量中指定了使用 FlagGems 注意力后端，就返回 FlagGems 注意力后端
         if use_flaggems_attn:
             print("Using FlagGems attention backend.")
             return "vllm_fl.dispatch.backends.flaggems.impl.attention.AttentionFLBackend"
 
+        # 默认走 vLLM 自己的 Triton! 
         return AttentionBackendEnum.TRITON_ATTN.get_path()
 
     def moe_align_block_size(

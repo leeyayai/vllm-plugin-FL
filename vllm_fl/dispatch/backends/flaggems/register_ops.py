@@ -80,7 +80,7 @@ def register_builtins(registry) -> None:
             priority=BackendPriority.DEFAULT,
         ),
         # Normalization
-        OpImpl(
+        OpImpl( # 注册 RMSNorm 操作
             op_name="rms_norm",
             impl_id="default.flagos",
             kind=BackendImplKind.DEFAULT,

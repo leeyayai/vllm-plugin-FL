@@ -19,7 +19,7 @@ class RMSNormFL(RMSNorm):
     ) -> None:
         super().__init__(hidden_size, eps, var_hidden_size, has_weight, dtype)
 
-    def forward_oot(
+    def forward_oot( #只做转发
         self,
         x: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
