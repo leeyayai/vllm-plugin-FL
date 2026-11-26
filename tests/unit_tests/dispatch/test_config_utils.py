@@ -61,3 +61,12 @@ def test_capability_probe_failure_falls_back_to_vendor_config(monkeypatch):
 
     assert path is not None
     assert path.name == "nvidia.yaml"
+
+
+def test_metax_routes_gemm_through_native_backend():
+    config = load_platform_config("metax")
+
+    assert config is not None
+    assert {"linear", "mm", "addmm", "addmm_"}.issubset(
+        config["flagos_blacklist"]
+    )

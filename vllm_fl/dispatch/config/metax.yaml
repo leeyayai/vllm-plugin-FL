@@ -31,22 +31,31 @@ op_backends:
     - vendor:metax
   # All other ops: prefer FlagGems (Triton), fallback to reference (PyTorch native)
   silu_and_mul:
+    # - vendor:metax
     - flagos
     - reference
   rms_norm:
+    # - vendor:metax
     - flagos
     - reference
   rotary_embedding:
+    # - vendor:metax
     - flagos
     - reference
   topk_softmax:
     - flagos
     - reference
 
-# FlagOS operator blacklist
+# FlagOS operator blacklist 黑名单，不用的FlagGems算子
 flagos_blacklist:
   - masked_fill
   - masked_fill_
+  # GEMM family -> MetaX mcblas; `linear` alone still lands on the slower
+  # FlagGems addmm (bias) / mm (no bias) path, so all four are needed.
+  - linear
+  - mm
+  - addmm
+  - addmm_
 
 # OOT (Out-of-Tree) operator blacklist
 oot_blacklist:

@@ -173,6 +173,10 @@ def register_model():
 
     _register_gdn_packed_decode_patch()
 
+    from vllm_fl.patches.rope_cache import apply_rope_cache_patch
+
+    apply_rope_cache_patch()
+
     # Register GLM-5 (GlmMoeDsa) — config not yet upstream
     try:
         from vllm.transformers_utils.config import _CONFIG_REGISTRY

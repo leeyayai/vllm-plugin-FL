@@ -20,11 +20,9 @@ def silu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
     Returns:
         Output tensor of shape [..., d]
     """
-    from flag_gems.modules.activation import gems_silu_and_mul
+    from flag_gems.modules.activation import gems_silu_and_mul_packed
 
-    d = x.shape[-1] // 2
-    x1, x2 = x[..., :d], x[..., d:]
-    return gems_silu_and_mul(x1, x2)
+    return gems_silu_and_mul_packed(x)
 
 
 def gelu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:

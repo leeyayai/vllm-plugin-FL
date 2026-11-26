@@ -44,10 +44,12 @@ from datetime import datetime
 from statistics import mean
 
 # total runs for each case
-RUNS = 4
+# RUNS = 4
+RUNS = 2
 
 # skip first N runs
-SKIP_FIRST = 1
+# SKIP_FIRST = 1
+SKIP_FIRST = 0
 
 # Baseline cases used when --enable-all is not set.
 # Each case is a tuple:
