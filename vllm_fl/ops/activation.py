@@ -4,7 +4,7 @@ import torch
 from vllm.model_executor.layers.activation import SiluAndMul, GeluAndMul
 from vllm_fl.dispatch import CachedOp
 
-_silu_and_mul = CachedOp("silu_and_mul")
+_silu_and_mul = CachedOp("silu_and_mul")  # 在缓存 SiluAndMul 实现里找，找不到调算子管理器找
 _gelu_and_mul = CachedOp("gelu_and_mul")
 
 

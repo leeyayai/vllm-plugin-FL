@@ -28,15 +28,19 @@ logger = logging.getLogger(__name__)
 
 # Debug printing control
 _DISPATCH_DEBUG = os.getenv("VLLM_FL_DISPATCH_DEBUG", "0") == "1"
+# 控制调试信息，以及把实际使用过的算子记录到 FlagGems 的日志文件中。
+# 从环境变量读取 VLLM_FL_DISPATCH_DEBUG，默认关闭调试信息。设置为 "1"：开启调试。
 
 # Record which dispatch-level ops are used into the FlagGems oplist file,
-# so users can inspect runtime op usage in one place.
-_FLAGOS_OPLIST_LOCK = threading.Lock()
+# 定义记录用的变量，确保线程安全。
+_FLAGOS_OPLIST_LOCK = threading.Lock() # 线程锁，防止多个线程同时写记录。
 _RECORDED_FLAGOS_OPS: Set[Tuple[str, str]] = set()  # (op_name, impl_id)
+# 集合，保存已经记录过的算子。算子实现是有id的，如：("silu_and_mul", "fl_silu_and_mul")
 
 
 def _record_default_flagos_op(op_name: str, impl: OpImpl) -> None:
     """Record dispatch-level op usage into the FlagGems oplist file.
+      记录算子使用情况，把当前使用的算子及其具体实现记录到 FlagGems 的日志文件中。
 
     Writes through the FlagGems logger's file handlers directly so that the
     record goes via the same file descriptor that FlagGems itself uses.  This
@@ -46,22 +50,26 @@ def _record_default_flagos_op(op_name: str, impl: OpImpl) -> None:
     processes such as offline inference.
     """
     key = (op_name, impl.impl_id)
-    with _FLAGOS_OPLIST_LOCK:
-        if key in _RECORDED_FLAGOS_OPS:
+    with _FLAGOS_OPLIST_LOCK:  # 加锁,推理中可能有多个线程同时调用算子，记录一次即可。
+        # 为什么记录一次就行？
+        #  (op_name, impl.impl_id) ，这里的key是包括：算子实现id的
+        # 如果服务运行期间没有切换算子策略，那么通常使用的实现不会变化。
+        # 如果发生了策略切换，或者重新选择了后端，就可能使用新的实现。
+        if key in _RECORDED_FLAGOS_OPS:  # 如果已经记录过，就直接返回。
             return
         try:
-            fg_logger = logging.getLogger("flag_gems")
+            fg_logger = logging.getLogger("flag_gems") # 找到 FlagGems 的日志处理器
             line = (
                 f"[DEBUG] vllm_fl.dispatch.ops.{op_name}: {impl.impl_id}"
-            )
+            ) # 
             # Write directly through each FlagGems-owned FileHandler so
             # that the file position stays synchronised with FlagGems'
             # own writes.  Using ``logger.debug()`` would prepend an
             # unwanted ``[DEBUG] flag_gems.<funcName>:`` prefix added by
             # the handler's formatter.
-            for handler in fg_logger.handlers:
+            for handler in fg_logger.handlers:  # 遍历 FlagGems 的所有日志处理器
                 if (
-                    isinstance(handler, logging.FileHandler)
+                    isinstance(handler, logging.FileHandler) # 只选择 FlagGems 自己管理的文件日志处理器。
                     and getattr(handler, "_flaggems_owned", False)
                 ):
                     handler.stream.write(line + "\n")
@@ -72,40 +80,48 @@ def _record_default_flagos_op(op_name: str, impl: OpImpl) -> None:
             return
 
 
-@dataclass
+@dataclass  # 定义 OpManager 的状态
 class _OpManagerState:
     """Internal state for OpManager."""
-    init_pid: int = -1
-    initialized: bool = False
-    policy_epoch: int = 0
+    init_pid: int = -1  # 初始化时的进程 ID
+    initialized: bool = False # 	是否已经初始化
+    policy_epoch: int = 0 # 当前策略版本号
 
-
-class OpManager:
+# ----------------------------算子管理器--------------------------------
+class OpManager: 
     """
     Main manager for operator dispatching and selection.
-
+    管理有哪些算子实现、应该选择哪个实现、缓存选择结果，以及处理失败的实现。
     Responsibilities:
     - Lazy initialization and plugin discovery
     - Multi-process safety (PID detection + at_fork)
     - Policy-based operator selection
     - Dispatch caching with invalidation
     """
-
+    # ----------------------------初始化管理器-----------------------------
     def __init__(self, registry: Optional[OpRegistry] = None) -> None:
-        self._lock = threading.RLock()
-        self._registry = registry or OpRegistry()
-        self._state = _OpManagerState()
+        self._lock = threading.RLock()  # 线程锁，防止多个线程同时写状态。
+        self._registry = registry or OpRegistry() # 算子注册表，保存有哪些算子实现。
+        self._state = _OpManagerState() # 保存管理器的运行状态，例如是否初始化、当前策略版本。
         # Cache for resolve(): (op_name, policy, epoch) -> chosen impl.
+        # 缓存已经选好的算子实现。silu_and_mul -> FlagGems实现
         self._dispatch_cache: Dict[Tuple[str, "SelectionPolicy", int], OpImpl] = {}
         # Cache for resolve_candidates(): (op_name, policy, epoch) -> ordered impls.
-        self._candidates_cache: Dict[
+        self._candidates_cache: Dict[ # 缓存算子的候选实现列表。
+            #silu_and_mul:
+                # 1. FlagGems实现
+                # 2. Triton实现
+                # 3. PyTorch实现
             Tuple[str, "SelectionPolicy", int], list[OpImpl]
         ] = {}
+        # 记录每个算子最近使用的是哪个实现。
         self._called_ops: Dict[str, str] = {}  # Map op_name -> last_used_impl_id
+        # 记录哪些实现执行失败过
         self._failed_impls: Dict[str, Set[str]] = {}  # Map op_name -> set of failed impl_ids
 
-        # Register at_fork handler for multi-process safety
+        # Register at_fork handler for multi-process safety 多进程使用
         try:
+            # 注册 at_fork 处理函数，用于在子进程创建后重置状态。self._reset_after_fork
             os.register_at_fork(after_in_child=self._reset_after_fork)
         except AttributeError:
             # os.register_at_fork not available (Windows)
@@ -114,14 +130,15 @@ class OpManager:
     @property
     def registry(self) -> OpRegistry:
         """Get the underlying operator registry."""
-        return self._registry
+        return self._registry  # _registry,
+    # 通过manager.registry使用，@property 的作用是让你像访问属性一样调用它，不需要写括号。
 
     @property
     def policy_epoch(self) -> int:
         """Current manager policy epoch used to invalidate dispatch caches."""
-        return self._state.policy_epoch
+        return self._state.policy_epoch  # _state.policy_epoch
 
-    def _reset_after_fork(self) -> None:
+    def _reset_after_fork(self) -> None:  # 多进程使用，重置
         """Reset state after process fork."""
         with self._lock:
             self._state.initialized = False
@@ -133,17 +150,17 @@ class OpManager:
             self._failed_impls.clear()
             logger.debug("OpManager reset after fork")
 
-    def bump_policy_epoch(self) -> None:
+    def bump_policy_epoch(self) -> None:  # 策略发生变化时，清理缓存
         """
         Increment policy epoch to invalidate dispatch cache.
 
         Call this when policy changes at runtime.
         """
         with self._lock:
-            self._state.policy_epoch += 1
-            self._dispatch_cache.clear()
-            self._candidates_cache.clear()
-            self._failed_impls.clear()
+            self._state.policy_epoch += 1  # 策略版本号增加，无效缓存
+            self._dispatch_cache.clear()  # 清理缓存，使所有缓存的实现都无效
+            self._candidates_cache.clear()  # 清理缓存，使所有缓存的候选实现都无效
+            self._failed_impls.clear()  # 清理缓存，使所有缓存的失败实现都无效
             logger.debug(f"Policy epoch bumped to {self._state.policy_epoch}")
 
     def clear_failed_impls(self, op_name: Optional[str] = None) -> None:
@@ -612,26 +629,36 @@ class OpManager:
         return self._resolve_impl(op_name).impl_id
 
 
-# Global default instance
-_default_manager: Optional[OpManager] = None
+# Global default instance  # 管理一个全局默认的 OpManager，保证整个程序默认使用同一个管理器。
+_default_manager: Optional[OpManager] = None  # 保存默认的 OpManager，初始为 None，表示还没有创建。
+# 线程锁，防止多个线程同时创建管理器。
 _manager_lock = threading.RLock()
 
 
-def get_default_manager() -> OpManager:
+def get_default_manager() -> OpManager: # 获取默认管理器
     """Get or create the global default OpManager instance."""
-    global _default_manager
+    global _default_manager # 全局默认管理器
+    # 单例模式，确保全局只有一个默认 OpManager 实例。
+    # 加global，确保在函数内部可以修改全局变量。
 
     if _default_manager is None:
-        with _manager_lock:
-            if _default_manager is None:
-                _default_manager = OpManager()
+        with _manager_lock: # A 发现管理器不存在，进入加锁。 
+            if _default_manager is None: # 检查是否还是 None，防止其他线程已经创建了。
+                _default_manager = OpManager() # 没有才创建
+
+    #  单例模式：要检查两次
+    # 假设线程 A 和线程 B 同时调用：
+    # - A 发现管理器不存在，进入加锁。
+    # - B 也发现管理器不存在，但需要等待 A 释放锁。
+    # - A 创建管理器并释放锁。
+    # - B 获得锁，再检查一次，发现已经创建，就不再创建。
 
     return _default_manager
 
 
-def reset_default_manager() -> None:
+def reset_default_manager() -> None: # 重置默认管理器
     """Reset the global default OpManager (useful for testing)."""
     global _default_manager
 
-    with _manager_lock:
+    with _manager_lock: # 加锁后，把默认管理器重新设置为 None。
         _default_manager = None
