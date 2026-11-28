@@ -163,7 +163,7 @@ class OpManager:
             self._failed_impls.clear()  # 清理缓存，使所有缓存的失败实现都无效
             logger.debug(f"Policy epoch bumped to {self._state.policy_epoch}")
 
-    def clear_failed_impls(self, op_name: Optional[str] = None) -> None:
+    def clear_failed_impls(self, op_name: Optional[str] = None) -> None:  # 清理失败的实现缓存
         """
         Clear the failed implementations cache.
 
@@ -181,7 +181,7 @@ class OpManager:
                 del self._failed_impls[op_name]
                 logger.debug(f"Cleared failed implementations cache for op '{op_name}'")
 
-    def get_failed_impls(self, op_name: Optional[str] = None) -> Dict[str, Set[str]]:
+    def get_failed_impls(self, op_name: Optional[str] = None) -> Dict[str, Set[str]]:  # 获取失败的实现缓存
         """
         Get the failed implementations cache.
 
@@ -199,7 +199,8 @@ class OpManager:
             else:
                 return {}
 
-    def ensure_initialized(self) -> None:
+    # -----------------------确保 OpManager 在当前进程中完成初始化，并注册内置算子---------------------
+    def ensure_initialized(self) -> None: # 确保 OpManager 在当前进程中完成初始化，并注册内置算子
         """
         Ensure the manager is initialized in the current process.
 
@@ -207,12 +208,15 @@ class OpManager:
         1. PID check (multi-process safety)
         2. Register built-in operator implementations
         """
-        with self._lock:
+        with self._lock:  # 加锁，然后获取当前进程的 PID（进程 ID）
             pid = os.getpid()
 
             # Check if already initialized in this process
-            if self._state.initialized and self._state.init_pid == pid:
+            if self._state.initialized and self._state.init_pid == pid: # 是否初始化过
                 return
+            # 如果已经初始化，而且 PID 一样，就直接返回，不再重复初始化。
+            # 为什么还要检查 PID？
+            # 因为 vLLM 可能使用多进程。父进程初始化过，不代表子进程也完成了初始化。
 
             logger.debug(f"Initializing OpManager in PID {pid}")
 
@@ -220,24 +224,33 @@ class OpManager:
             self._state.initialized = True
             self._state.init_pid = pid
 
+            # ---------------------注册内置算子----------------
             # Register built-in operators
-            from . import builtin_ops
-            builtin_ops.register_builtins(self._registry)
+            # 导入 builtin_ops，然后调用 register_builtins()，把项目自带的算子实现注册到 Registry 中
+            # silu_and_mul:
+            #     FlagGems 实现
+            #     PyTorch 实现
 
-            # Invalidate cache
+            # gelu_and_mul:
+            #     FlagGems 实现
+            #     PyTorch 实现
+            from . import builtin_ops  
+            builtin_ops.register_builtins(self._registry)  # 
+
+            # 因为注册了新的算子实现 清理缓存 Invalidate cache
             self._state.policy_epoch += 1
             self._dispatch_cache.clear()
             self._candidates_cache.clear()
 
-            # Print initialization summary
+            # 统计注册情况 Print initialization summary
             snap = self._registry.snapshot()
-            total_ops = len(snap.impls_by_op)
-            total_impls = sum(len(impls) for impls in snap.impls_by_op.values())
+            total_ops = len(snap.impls_by_op) # 总算子数
+            total_impls = sum(len(impls) for impls in snap.impls_by_op.values()) # 总实现数
 
             logger.info(f"OpManager initialized: {total_ops} ops with {total_impls} implementations")
 
-            # Group implementations by kind for summary
-            vendor_count = sum(1 for impls in snap.impls_by_op.values()
+            # Group implementations by kind for summary 按实现类型统计数量
+            vendor_count = sum(1 for impls in snap.impls_by_op.values() # 统计厂商提供的算子实现数量
                              for impl in impls if impl.kind == BackendImplKind.VENDOR)
             reference_count = sum(1 for impls in snap.impls_by_op.values()
                                 for impl in impls if impl.kind == BackendImplKind.REFERENCE)
@@ -247,10 +260,10 @@ class OpManager:
             logger.debug(f"  Vendor: {vendor_count}, Default: {default_count}, Reference: {reference_count}")
 
             # Print detailed operator list if debug is enabled
-            if _DISPATCH_DEBUG:
+            if _DISPATCH_DEBUG:# 如果开启了调试模式，就打印每种算子具体注册了哪些实现。
                 self._print_registered_operators()
 
-    def _print_registered_operators(self) -> None:
+    def _print_registered_operators(self) -> None: # 打印注册的算子和实现
         """Print detailed list of registered operators and their implementations."""
         snap = self._registry.snapshot()
 
@@ -273,6 +286,7 @@ class OpManager:
 
         logger.info("\n" + "="*80 + "\n")
 
+    # -----------------------检查算子实现是否符合策略的供应商过滤---------------------
     def _matches_vendor_filters(self, impl: OpImpl, policy: SelectionPolicy) -> bool:
         """Check if implementation matches policy vendor filters."""
         if impl.kind != BackendImplKind.VENDOR:
@@ -291,10 +305,12 @@ class OpManager:
 
         return True
 
+    # -----------------------获取默认选择顺序---------------------
     def _default_order(self, policy: SelectionPolicy) -> list[str]:
         """Get default selection order based on policy."""
         return policy.get_default_order()
 
+    # -----------------------记录首次使用算子实现---------------------
     def _record_first_use(self, op_name: str, impl: OpImpl) -> None:
         """Log and record the selected implementation when it changes."""
         impl_id = impl.impl_id
@@ -324,6 +340,7 @@ class OpManager:
 
             self._called_ops[op_name] = impl_id
 
+    # -----------------------记录算子实现失败失败---------------------
     def _mark_failed_impl(self, op_name: str, impl_id: str) -> None:
         """Remember that an implementation failed for fallback selection."""
         with self._lock:
@@ -331,6 +348,7 @@ class OpManager:
                 self._failed_impls[op_name] = set()
             self._failed_impls[op_name].add(impl_id)
 
+    # -----------------------重点：根据策略选择算子实现---------------------
     def _resolve_impl(self, op_name: str) -> OpImpl:
         """Resolve and cache the best implementation for an operator."""
         self.ensure_initialized()
@@ -340,10 +358,10 @@ class OpManager:
 
         cache_key = (op_name, policy, epoch)
         cached = self._dispatch_cache.get(cache_key)
-        if cached is not None:
+        if cached is not None: # 如果缓存中已经有了，就直接返回
             return cached
 
-        candidates = self._compute_candidates(op_name, policy)
+        candidates = self._compute_candidates(op_name, policy) # 筛选出真正可用的算子实现
         order = policy.per_op_order_dict.get(op_name) or self._default_order(policy)
 
         chosen: Optional[OpImpl] = None
@@ -522,6 +540,8 @@ class OpManager:
 
         return result
 
+    # -----------------------重点：根据策略选择算子实现---------------------  
+    #   _resolve_impl()，它负责选择使用哪个算子实现；而这里的 call() 负责执行算子，并在执行失败时尝试其他实现。
     def call(self, op_name: str, *args, **kwargs):
         """
         Resolve and call an operator implementation with optional fallback support.
@@ -552,7 +572,7 @@ class OpManager:
             self._record_first_use(op_name, impl)
 
             return self._call_with_hooks(op_name, impl.fn, args, kwargs)
-        candidates = self.resolve_candidates(op_name)
+        candidates = self.resolve_candidates(op_name) # 筛选出真正可用的算子实现
         last_error = None
 
         # Get failed implementations for this op (skip them)

@@ -21,7 +21,7 @@ logger = get_logger()
 # Directory containing vendor backends
 _VENDOR_BACKENDS_DIR = os.path.join(os.path.dirname(__file__), "backends", "vendor")
 
-def _find_vendor_backend_dir(
+def _find_vendor_backend_dir(  # 查找厂商的后端目录
     vendor_name: str,
     available_vendor_dirs: set[str],
 ) -> str | None:
@@ -34,7 +34,16 @@ def _find_vendor_backend_dir(
     # Keep compatibility with MetaX runtime naming.
     if vendor_name == "maca":
         vendor_name = "metax"
-    vendor_map = get_vendor_device_map()
+    vendor_map = get_vendor_device_map()  # 去配置文件里找
+    # 如：metax厂商，算子咋metax.yaml
+    # op_backends:
+    #     # attention_backend: prioritize vendor (MACA attention)
+    #     attention_backend:
+    #         - vendor:metax
+    #     # All other ops: prefer FlagGems (Triton), fallback to reference (PyTorch native)
+    #     silu_and_mul:
+    #         - flagos
+    #         - reference
     if vendor_name not in vendor_map:
         return None
     value = vendor_map[vendor_name]

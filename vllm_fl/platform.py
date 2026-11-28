@@ -260,6 +260,7 @@ class PlatformFL(Platform):
                 attention_config.use_trtllm_attention = False
                 attention_config.disable_flashinfer_prefill = True
 
+    # ----------------------获取attention_backend的后端----------------------------------
     @classmethod
     def get_attn_backend_cls(
         cls,
@@ -270,10 +271,15 @@ class PlatformFL(Platform):
         """Get the attention backend class path using the dispatch mechanism."""
         from vllm_fl.dispatch import call_op
 
+
+
         use_mla = attn_selector_config.use_mla
         use_sparse = attn_selector_config.use_sparse
 
         backend_path = call_op("attention_backend", use_mla=use_mla, use_sparse=use_sparse)
+        #  也是一样走到 算子分发器，，然后走后端实现
+        #  主要改这个yaml，
+        # 修改策略 E:\AI推理115\代码\原版\vllm-plugin-FL-old\vllm_fl\dispatch\config\metax.yaml
 
         logger.info_once(
             "Using attention backend via dispatch (use_mla=%s, use_sparse=%s): %s",
