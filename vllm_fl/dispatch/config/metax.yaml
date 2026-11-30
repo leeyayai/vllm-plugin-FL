@@ -47,6 +47,22 @@ op_backends:
 flagos_blacklist:
   - masked_fill
   - masked_fill_
+  # High-frequency lightweight copy/indexing ops (keep on native MACA PyTorch C++ ATen)
+  - index_put_
+  - index_put
+  - _index_put_impl_
+  - nonzero
+  - copy_
+  - to_copy
+  - index
+  # Sampling fallback ops
+  - sort
+  - sort_stable
+  - argsort
+  - cumsum
+  - cumsum_
+  - softmax
+  - log_softmax
 
 # OOT (Out-of-Tree) operator blacklist
 oot_blacklist:

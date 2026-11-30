@@ -247,6 +247,7 @@ class FlashAttentionMetadata:
     max_num_splits: int = 0
 
     causal: bool = True
+    prefill_cu_seqlens_k: torch.Tensor | None = None
 
 
 def _get_sliding_window_configs(
@@ -443,6 +444,15 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 - common_attn_metadata.query_start_loc[num_decodes]
             )
             prefill_seq_lens = common_attn_metadata.seq_lens[num_decodes:num_reqs]
+            assert prefill_seq_lens.shape[0] == num_prefills, (
+                f"prefill_seq_lens length mismatch: "
+                f"{prefill_seq_lens.shape[0]} vs {num_prefills}"
+            )
+            prefill_cu_seqlens_k = torch.nn.functional.pad(
+                prefill_seq_lens.cumsum(dim=0, dtype=torch.int32),
+                (1, 0),
+                value=0,
+            )
             prefill_block_table_tensor = common_attn_metadata.block_table_tensor[
                 num_decodes:num_reqs
             ]
@@ -450,6 +460,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             prefill_max_seq_len = 0
             prefill_query_start_loc = None
             prefill_seq_lens = None
+            prefill_cu_seqlens_k = None
             prefill_block_table_tensor = None
         # \------------------------- Metax Modification -------------------------/
 
@@ -584,6 +595,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             prefill_query_start_loc=prefill_query_start_loc,
             prefill_max_seq_len=prefill_max_seq_len,
             prefill_seq_lens=prefill_seq_lens,
+            prefill_cu_seqlens_k=prefill_cu_seqlens_k,
             prefill_block_table=prefill_block_table_tensor,
             # \------------------------- Metax Modification -------------------------/
             block_table=block_table_tensor,
@@ -798,11 +810,15 @@ class FlashAttentionImpl(AttentionImpl):
                 # For handling prefill decode split
                 num_decode_tokens = attn_metadata.num_decode_tokens
                 if attn_metadata.num_prefills > 0:
-                    cu_prefix_kv_lens = torch.tensor(
-                        [0] + attn_metadata.prefill_seq_lens.tolist(),
-                        device=attn_metadata.prefill_seq_lens.device,
-                        dtype=torch.int32,
-                    ).cumsum(dim=0, dtype=torch.int32)
+                    cu_prefix_kv_lens = attn_metadata.prefill_cu_seqlens_k
+                    if cu_prefix_kv_lens is None:
+                        cu_prefix_kv_lens = torch.nn.functional.pad(
+                            attn_metadata.prefill_seq_lens.cumsum(
+                                dim=0, dtype=torch.int32
+                            ),
+                            (1, 0),
+                            value=0,
+                        )
                     output[num_decode_tokens:num_actual_tokens] = (
                         flash_attn_varlen_func(
                             q=query[num_decode_tokens:num_actual_tokens],
