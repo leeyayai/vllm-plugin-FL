@@ -16,16 +16,9 @@ except ImportError:
 
 
 def _apply_top_k_only(logits: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-    """Mask out logits below the k-th largest value without full-vocab sort."""
-    vocab_size = logits.shape[-1]
-    no_top_k_mask = k == vocab_size
-    safe_k = k.masked_fill(no_top_k_mask, 1)
-    max_k = int(safe_k.max().item())
-    if max_k >= vocab_size:
-        return logits
-    topk_vals, _ = torch.topk(logits, max_k, dim=-1, largest=True, sorted=True)
-    thresholds = topk_vals.gather(-1, (safe_k - 1).unsqueeze(-1))
-    thresholds = thresholds.masked_fill(no_top_k_mask.unsqueeze(-1), -float("inf"))
+    """Mask out logits below the k-th largest value without host synchronization."""
+    sorted_logits = torch.sort(logits, dim=-1, descending=True).values
+    thresholds = sorted_logits.gather(-1, (k - 1).unsqueeze(-1))
     return logits.masked_fill_(logits < thresholds, -float("inf"))
 
 
@@ -41,30 +34,12 @@ def _apply_top_k_top_p_metax(
             return _flaggems_top_p_mask_(logits, p)
         return topk_topp_sampler.apply_top_k_top_p_pytorch(logits, k, p)
 
-    # 2. Pure top-k: topk threshold masking without full sort
+    # 2. Pure top-k: sort with a fixed output shape, then gather on device
     if p is None and k is not None:
         return _apply_top_k_only(logits, k)
 
-    # 3. top-k + top-p: prune to [B, max_k] first, then filter small candidate set
-    vocab_size = logits.shape[-1]
-    no_top_k_mask = k == vocab_size
-    if no_top_k_mask.any():
-        if _flaggems_top_p_mask_ is not None and logits.ndim == 2 and logits.is_cuda:
-            _apply_top_k_only(logits, k)
-            return _flaggems_top_p_mask_(logits, p)
-        return topk_topp_sampler.apply_top_k_top_p_pytorch(logits, k, p)
-
-    max_k = int(k.max().item())
-    if max_k >= vocab_size:
-        if _flaggems_top_p_mask_ is not None and logits.ndim == 2 and logits.is_cuda:
-            return _flaggems_top_p_mask_(logits, p)
-        return topk_topp_sampler.apply_top_k_top_p_pytorch(logits, k, p)
-
-    topk_vals, topk_idx = torch.topk(logits, max_k, dim=-1, largest=True, sorted=True)
-    topk_vals = topk_topp_sampler.apply_top_k_top_p_pytorch(topk_vals, k, p)
-    logits.fill_(-float("inf"))
-    logits.scatter_(-1, topk_idx, topk_vals)
-    return logits
+    # 3. Mixed top-k/top-p: dynamic max_k would require a GPU-to-host sync.
+    return topk_topp_sampler.apply_top_k_top_p_pytorch(logits, k, p)
 
 
 # Replace the dispatch function with the MetaX-optimized path
