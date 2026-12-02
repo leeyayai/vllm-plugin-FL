@@ -1,3 +1,0 @@
-Prefill,Decode,Conc,Num Prompts,Benchmark Duration (s),Total Input Tokens,Total Output Tokens,Req/s,Output tok/s,Peak Output tok/s,Total tok/s,Mean TTFT (ms),Median TTFT (ms),P99 TTFT (ms),Mean TPOT (ms),Median TPOT (ms),P99 TPOT (ms),Mean ITL (ms),Median ITL (ms),P99 ITL (ms)
-4096,1024,64,256,164.92,1048576.0,262144.0,1.55,1589.52,2688.0,7947.6,3269.77,1237.71,17527.44,36.85,38.48,39.06,36.85,24.85,182.95
-16384,1024,64,128,280.63,2097152.0,131072.0,0.46,467.06,1344.0,7939.98,27731.28,4448.54,100847.87,106.77,122.37,130.02,106.77,48.97,302.23

@@ -1,3 +1,0 @@
-Prefill,Decode,Conc,Num Prompts,Successful Requests,Run Status,Benchmark Duration (s),Total Input Tokens,Total Output Tokens,Req/s,Output tok/s,Peak Output tok/s,Total tok/s,Mean TTFT (ms),Median TTFT (ms),P99 TTFT (ms),Mean TPOT (ms),Median TPOT (ms),P99 TPOT (ms),Mean ITL (ms),Median ITL (ms),P99 ITL (ms)
-4096,1024,64,256,256.0,SUCCESS,301.23,1048576.0,262144.0,0.85,870.24,1408.0,4351.19,5584.15,1451.84,31777.57,67.61,70.63,71.13,67.61,47.31,254.45
-4096,1024,64,256,256.0,SUCCESS,314.17,1048576.0,262144.0,0.81,834.41,1408.0,4172.07,4859.94,1440.05,26951.25,71.66,70.62,88.66,71.66,47.3,253.51
