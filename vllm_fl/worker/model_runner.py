@@ -4549,7 +4549,7 @@ class ModelRunnerFL(
         # Clear ephemeral state.
         self.execute_model_state = None
 
-        if logits is None and grammar_output is None:
+        if logits is None:
             from vllm.v1.outputs import SamplerOutput
 
             num_reqs = len(scheduler_output.num_scheduled_tokens)
@@ -5278,6 +5278,10 @@ class ModelRunnerFL(
         embed_w = getattr(embed_tokens, "weight", None)
         is_tied = embed_w is not None and embed_w.data_ptr() == weight.data_ptr()
 
+        if hasattr(lm_head, "_fl_weight_nn"):
+            lm_head._fl_weight_nn.copy_(weight.detach().t())
+            return
+
         w_nn = weight.detach().t().contiguous()
         lm_head._fl_weight_nn = w_nn
         lm_head._fl_vocab_size = weight.shape[0]
@@ -5624,6 +5628,9 @@ class ModelRunnerFL(
                 param = model.get_parameter(name)  # TODO: buffers?
                 param.copy_(loaded_weight)
                 loaded_weights.add(name)
+
+        # Refresh pre-transposed lm_head NN buffer after inplace weight reload.
+        self._maybe_repack_lm_head_nn()
 
         # logging and validation
         counter_after_reloading = time.perf_counter()
