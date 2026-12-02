@@ -47,6 +47,13 @@ op_backends:
 flagos_blacklist:
   - masked_fill
   - masked_fill_
+  # Route dense GEMM ops to native MACA mcBLAS (verified faster across M=1..2048 on C500)
+  - linear
+  - mm
+  - addmm
+  - addmm_out
+  - bmm
+  - baddmm
   # High-frequency lightweight copy/indexing ops (keep on native MACA PyTorch C++ ATen)
   - index_put_
   - index_put

@@ -2231,6 +2231,20 @@ class ModelRunnerFL(
             logits_indices = query_start_loc[1:] - 1
             spec_decode_metadata = None
             num_sampled_tokens = np.ones(num_reqs, dtype=np.int32)
+            # Skip lm_head + sampling when every request in the step is an unfinished
+            # chunked prefill (0 tokens will be kept/sampled).
+            self._skip_chunk_only_logits = (
+                not self.is_pooling_model
+                and not self.lora_config
+                and not self.broadcast_pp_output
+                and self.speculative_config is None
+                and num_reqs > 0
+                and all(
+                    (self.input_batch.num_computed_tokens_cpu[self.input_batch.req_id_to_index[rid]] + n_sched)
+                    < self.input_batch.num_prompt_tokens[self.input_batch.req_id_to_index[rid]]
+                    for rid, n_sched in scheduler_output.num_scheduled_tokens.items()
+                )
+            )
         else:
             # Get the number of draft tokens for each request.
             # Iterate over the dictionary rather than all requests since not all
@@ -4432,8 +4446,12 @@ class ModelRunnerFL(
                         kv_connector_output,
                     )
 
-                sample_hidden_states = hidden_states[logits_indices]
-                logits = self.model.compute_logits(sample_hidden_states)
+                if getattr(self, "_skip_chunk_only_logits", False):
+                    sample_hidden_states = hidden_states[:0]
+                    logits = None
+                else:
+                    sample_hidden_states = hidden_states[logits_indices]
+                    logits = self.model.compute_logits(sample_hidden_states)
             else:
                 # Rare case.
                 assert not self.is_pooling_model
@@ -4531,14 +4549,25 @@ class ModelRunnerFL(
         # Clear ephemeral state.
         self.execute_model_state = None
 
-        # Apply structured output bitmasks if present.
-        if grammar_output is not None:
-            apply_grammar_bitmask(
-                scheduler_output, grammar_output, self.input_batch, logits
-            )
+        if logits is None and grammar_output is None:
+            from vllm.v1.outputs import SamplerOutput
 
-        with record_function_or_nullcontext("gpu_model_runner: sample"):
-            sampler_output = self._sample(logits, spec_decode_metadata)
+            num_reqs = len(scheduler_output.num_scheduled_tokens)
+            sampler_output = SamplerOutput(
+                sampled_token_ids=torch.zeros(
+                    (num_reqs, 1), dtype=torch.int32, device=self.device
+                ),
+                logprobs_tensors=None,
+            )
+        else:
+            # Apply structured output bitmasks if present.
+            if grammar_output is not None:
+                apply_grammar_bitmask(
+                    scheduler_output, grammar_output, self.input_batch, logits
+                )
+
+            with record_function_or_nullcontext("gpu_model_runner: sample"):
+                sampler_output = self._sample(logits, spec_decode_metadata)
 
         self._update_states_after_model_execute(
             sampler_output.sampled_token_ids, scheduler_output
@@ -5222,6 +5251,68 @@ class ModelRunnerFL(
             new_config = update_config(config, config_overrides)
             setattr(self, config_name, new_config)
 
+    def _maybe_repack_lm_head_nn(self) -> None:
+        """Pre-transpose lm_head weight to contiguous NN layout (K, N) for mcBLAS NN.
+
+        Guarded to TP=1 and unquantized bf16/fp16 weights; executed at the end
+        of load_model() before any torch.compile warmup or CUDAGraph capture.
+        """
+        if self.parallel_config.tensor_parallel_size != 1:
+            return
+        lm_head = getattr(self.model, "lm_head", None)
+        if lm_head is None or not hasattr(lm_head, "weight"):
+            return
+        weight = lm_head.weight
+        if (
+            weight is None
+            or not weight.is_cuda
+            or weight.ndim != 2
+            or weight.dtype not in (torch.bfloat16, torch.float16)
+        ):
+            return
+        quant_method = getattr(lm_head, "quant_method", None)
+        if quant_method is not None and type(quant_method).__name__ != "UnquantizedLinearMethod":
+            return
+
+        embed_tokens = getattr(getattr(self.model, "model", None), "embed_tokens", None)
+        embed_w = getattr(embed_tokens, "weight", None)
+        is_tied = embed_w is not None and embed_w.data_ptr() == weight.data_ptr()
+
+        w_nn = weight.detach().t().contiguous()
+        lm_head._fl_weight_nn = w_nn
+        lm_head._fl_vocab_size = weight.shape[0]
+        # Keep weight attribute shape/dtype intact for LogitsProcessor / torch.compile guards.
+
+        orig_bias = getattr(lm_head, "bias", None)
+
+        def _nn_forward(x: torch.Tensor) -> torch.Tensor:
+            orig_shape = x.shape[:-1]
+            out = torch.mm(x.reshape(-1, x.shape[-1]), w_nn)
+            if orig_bias is not None:
+                out = out + orig_bias
+            return out.view(*orig_shape, w_nn.shape[1])
+
+        # Hook quant_method.apply if LogitsProcessor calls it; otherwise hook forward.
+        if quant_method is not None and hasattr(quant_method, "apply"):
+            def _nn_apply(layer, x: torch.Tensor, bias=None):
+                if layer is lm_head:
+                    orig_shape = x.shape[:-1]
+                    out = torch.mm(x.reshape(-1, x.shape[-1]), w_nn)
+                    if bias is not None:
+                        out = out + bias
+                    return out.view(*orig_shape, w_nn.shape[1])
+                return _orig_apply(layer, x, bias=bias)
+            _orig_apply = quant_method.apply
+            quant_method.apply = _nn_apply
+        else:
+            lm_head.forward = _nn_forward
+
+        logger.info_once(
+            "Repacked lm_head weight to contiguous NN layout %s (tied=%s)",
+            tuple(w_nn.shape),
+            is_tied,
+        )
+
     @instrument(span_name="Loading (GPU)")
     def load_model(self, load_dummy_weights: bool = False) -> None:
         """
@@ -5313,6 +5404,8 @@ class ModelRunnerFL(
                     )
                     eplb_models += 1
 
+                if not load_dummy_weights:
+                    self._maybe_repack_lm_head_nn()
                 time_after_load = time.perf_counter()
             self.model_memory_usage = m.consumed_memory
         except Exception as e:
