@@ -844,38 +844,22 @@ class FlashAttentionImpl(AttentionImpl):
                     decode_query = reshape_query_for_spec_decode(
                         decode_query, attn_metadata.num_decodes
                     )
-                    if num_decode_tokens == attn_metadata.num_decodes:
-                        flash_attn_with_kvcache_out(
-                            q=decode_query,
-                            k_cache=key_cache,
-                            v_cache=value_cache,
-                            out=output[:num_decode_tokens].unsqueeze(1),
-                            cache_seqlens=attn_metadata.decode_seq_lens,
-                            block_table=attn_metadata.decode_block_table,
-                            softmax_scale=self.scale,
-                            causal=True,
-                            window_size=self.sliding_window,
-                            alibi_slopes=self.alibi_slopes,
-                            softcap=self.logits_soft_cap,
-                            s_aux=self.sinks,
-                        )
-                    else:
-                        output_unreshape = flash_attn_with_kvcache(
-                            q=decode_query,
-                            k_cache=key_cache,
-                            v_cache=value_cache,
-                            block_table=attn_metadata.decode_block_table,
-                            cache_seqlens=attn_metadata.decode_seq_lens,
-                            softmax_scale=self.scale,
-                            causal=True,
-                            window_size=self.sliding_window,
-                            alibi_slopes=self.alibi_slopes,
-                            softcap=self.logits_soft_cap,
-                            s_aux=self.sinks,
-                        )
-                        output[:num_decode_tokens] = reshape_attn_output_for_spec_decode(
-                            output_unreshape
-                        )
+                    output_unreshape = flash_attn_with_kvcache(
+                        q=decode_query,
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        block_table=attn_metadata.decode_block_table,
+                        cache_seqlens=attn_metadata.decode_seq_lens,
+                        softmax_scale=self.scale,
+                        causal=True,
+                        window_size=self.sliding_window,
+                        alibi_slopes=self.alibi_slopes,
+                        softcap=self.logits_soft_cap,
+                        s_aux=self.sinks,
+                    )
+                    output[:num_decode_tokens] = reshape_attn_output_for_spec_decode(
+                        output_unreshape
+                    )
                 return output
             # └------------------------- Metax Modification -------------------------┘
 
