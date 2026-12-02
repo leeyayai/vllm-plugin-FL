@@ -50,10 +50,17 @@ flagos_blacklist:
   # Route dense GEMM ops to native MACA mcBLAS (verified faster across M=1..2048 on C500)
   - linear
   - mm
+  - mm_out
   - addmm
   - addmm_out
+  - addmm_dtype
+  - addmm_dtype_out
+  - addmm_
   - bmm
-  - baddmm
+  - bmm_out
+  - baddbmm
+  - baddbmm_out
+  - baddbmm_
   # High-frequency lightweight copy/indexing ops (keep on native MACA PyTorch C++ ATen)
   - index_put_
   - index_put
