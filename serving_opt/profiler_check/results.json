@@ -1,0 +1,163 @@
+[
+  {
+    "label": "eager",
+    "trace_path": "/workspace/benchmark_results/serving_opt/profiler_check/eager.trace.json",
+    "categories": {
+      "cpu_op": 3,
+      "cuda_runtime": 14,
+      "ac2g": 17,
+      "kernel": 3,
+      "": 60,
+      "Trace": 1
+    },
+    "kernel_count": 3,
+    "kernel_names": {
+      "mcblas__Mck_tf32gemm_nn_32x32x128_4m1n4k_256t_fp32_fp32_tf32_sb_0_0": 3
+    },
+    "kernel_examples": [
+      {
+        "ph": "X",
+        "cat": "kernel",
+        "name": "mcblas__Mck_tf32gemm_nn_32x32x128_4m1n4k_256t_fp32_fp32_tf32_sb_0_0",
+        "pid": 0,
+        "tid": 0,
+        "ts": 4761810682143.744,
+        "dur": 8.192,
+        "args": {
+          "External id": 1,
+          "queued": 1795618836682081160,
+          "device": 0,
+          "context": 0,
+          "stream": 0,
+          "correlation": 12,
+          "registers per thread": 115,
+          "shared memory": 32768,
+          "blocks per SM": 0.615385,
+          "warps per SM": 4.923077,
+          "grid": [
+            16,
+            4,
+            1
+          ],
+          "block": [
+            256,
+            1,
+            1
+          ],
+          "est. achieved occupancy %": 8
+        }
+      },
+      {
+        "ph": "X",
+        "cat": "kernel",
+        "name": "mcblas__Mck_tf32gemm_nn_32x32x128_4m1n4k_256t_fp32_fp32_tf32_sb_0_0",
+        "pid": 0,
+        "tid": 0,
+        "ts": 4761810682155.52,
+        "dur": 5.632,
+        "args": {
+          "External id": 2,
+          "queued": 1795618836682117899,
+          "device": 0,
+          "context": 0,
+          "stream": 0,
+          "correlation": 20,
+          "registers per thread": 115,
+          "shared memory": 32768,
+          "blocks per SM": 0.615385,
+          "warps per SM": 4.923077,
+          "grid": [
+            16,
+            4,
+            1
+          ],
+          "block": [
+            256,
+            1,
+            1
+          ],
+          "est. achieved occupancy %": 8
+        }
+      }
+    ]
+  },
+  {
+    "label": "graph_replay",
+    "trace_path": "/workspace/benchmark_results/serving_opt/profiler_check/graph_replay.trace.json",
+    "categories": {
+      "cuda_runtime": 11,
+      "ac2g": 14,
+      "kernel": 3,
+      "": 60,
+      "Trace": 1
+    },
+    "kernel_count": 3,
+    "kernel_names": {
+      "mcblas__Mck_tf32gemm_nn_32x32x128_4m1n4k_256t_fp32_fp32_tf32_sb_0_0": 3
+    },
+    "kernel_examples": [
+      {
+        "ph": "X",
+        "cat": "kernel",
+        "name": "mcblas__Mck_tf32gemm_nn_32x32x128_4m1n4k_256t_fp32_fp32_tf32_sb_0_0",
+        "pid": 0,
+        "tid": 0,
+        "ts": 4761810725865.979,
+        "dur": 9.969,
+        "args": {
+          "queued": 0,
+          "device": 0,
+          "context": 0,
+          "stream": 0,
+          "correlation": 46,
+          "registers per thread": 115,
+          "shared memory": 32768,
+          "blocks per SM": 0.615385,
+          "warps per SM": 4.923077,
+          "grid": [
+            16,
+            4,
+            1
+          ],
+          "block": [
+            256,
+            1,
+            1
+          ],
+          "est. achieved occupancy %": 8
+        }
+      },
+      {
+        "ph": "X",
+        "cat": "kernel",
+        "name": "mcblas__Mck_tf32gemm_nn_32x32x128_4m1n4k_256t_fp32_fp32_tf32_sb_0_0",
+        "pid": 0,
+        "tid": 0,
+        "ts": 4761810725895.766,
+        "dur": 6.62,
+        "args": {
+          "queued": 94382376549408,
+          "device": 0,
+          "context": 0,
+          "stream": 0,
+          "correlation": 54,
+          "registers per thread": 115,
+          "shared memory": 32768,
+          "blocks per SM": 0.615385,
+          "warps per SM": 4.923077,
+          "grid": [
+            16,
+            4,
+            1
+          ],
+          "block": [
+            256,
+            1,
+            1
+          ],
+          "est. achieved occupancy %": 8
+        }
+      }
+    ]
+  }
+]
