@@ -5296,7 +5296,31 @@ class ModelRunnerFL(
                 out = out + orig_bias
             return out.view(*orig_shape, w_nn.shape[1])
 
-        # Hook quant_method.apply if LogitsProcessor calls it; otherwise hook forward.
+        # Hook LogitsProcessor._get_logits (in case it calls F.linear directly),
+        # plus quant_method.apply / lm_head.forward as fallback.
+        logits_proc = getattr(self.model, "logits_processor", None)
+        if (
+            logits_proc is not None
+            and hasattr(logits_proc, "_get_logits")
+            and not hasattr(logits_proc, "_fl_nn_patched")
+        ):
+            _orig_get_logits = logits_proc._get_logits
+
+            def _nn_get_logits(hidden_states: torch.Tensor, lm_head_arg, embedding_bias=None):
+                if (
+                    lm_head_arg is lm_head
+                    and embedding_bias is None
+                    and hidden_states.is_cuda
+                    and hidden_states.dtype == w_nn.dtype
+                ):
+                    orig_shape = hidden_states.shape[:-1]
+                    out = torch.mm(hidden_states.reshape(-1, hidden_states.shape[-1]), w_nn)
+                    return out.view(*orig_shape, w_nn.shape[1])
+                return _orig_get_logits(hidden_states, lm_head_arg, embedding_bias)
+
+            logits_proc._get_logits = _nn_get_logits
+            logits_proc._fl_nn_patched = True
+
         if quant_method is not None and hasattr(quant_method, "apply"):
             def _nn_apply(layer, x: torch.Tensor, bias=None):
                 if layer is lm_head:
@@ -5311,10 +5335,11 @@ class ModelRunnerFL(
         else:
             lm_head.forward = _nn_forward
 
-        logger.info_once(
-            "Repacked lm_head weight to contiguous NN layout %s (tied=%s)",
+        logger.info(
+            "Repacked lm_head weight to contiguous NN layout %s (tied=%s, logits_proc=%s)",
             tuple(w_nn.shape),
             is_tied,
+            logits_proc is not None,
         )
 
     @instrument(span_name="Loading (GPU)")
