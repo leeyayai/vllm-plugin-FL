@@ -259,6 +259,53 @@ class PlatformFL(Platform):
                 attention_config.use_trtllm_ragged_deepseek_prefill = False
                 attention_config.use_trtllm_attention = False
                 attention_config.disable_flashinfer_prefill = True
+            # Adaptive prefill token budget ceiling based on GPU VRAM (when user kept default 2048)
+            scheduler_config = vllm_config.scheduler_config
+            if scheduler_config is not None:
+                if (
+                    scheduler_config.max_num_batched_tokens == 2048
+                    and not getattr(scheduler_config, "is_multimodal_model", False)
+                ):
+                    try:
+                        total_bytes = cls.get_device_total_memory(0)
+                        total_gib = total_bytes / (1024**3)
+                        if total_gib >= 48.0:
+                            target_mbt = 8192
+                        elif total_gib >= 24.0:
+                            target_mbt = 4096
+                        else:
+                            target_mbt = 2048
+                        if model_config is not None and model_config.max_model_len:
+                            target_mbt = min(target_mbt, model_config.max_model_len)
+                        if target_mbt > scheduler_config.max_num_batched_tokens:
+                            scheduler_config.max_num_batched_tokens = target_mbt
+                            if hasattr(scheduler_config, "max_num_scheduled_tokens"):
+                                scheduler_config.max_num_scheduled_tokens = None
+                            if hasattr(vllm_config, "_set_max_num_scheduled_tokens"):
+                                vllm_config._set_max_num_scheduled_tokens()
+                            logger.info(
+                                "MetaX adaptive prefill budget ceiling set to %d "
+                                "(GPU VRAM %.1f GiB, max_num_scheduled_tokens=%s).",
+                                target_mbt,
+                                total_gib,
+                                getattr(scheduler_config, "max_num_scheduled_tokens", None),
+                            )
+                    except Exception as e:
+                        logger.warning(
+                            "Failed to apply adaptive prefill budget ceiling: %s", e
+                        )
+                if (
+                    getattr(scheduler_config, "async_scheduling", False)
+                    and getattr(scheduler_config, "scheduler_cls", None)
+                    in (
+                        None,
+                        "vllm.v1.core.sched.scheduler.Scheduler",
+                        "vllm.v1.core.sched.async_scheduler.AsyncScheduler",
+                    )
+                ):
+                    scheduler_config.scheduler_cls = (
+                        "vllm_fl.worker.scheduler_fl.AsyncSchedulerFL"
+                    )
 
     # ----------------------获取attention_backend的后端----------------------------------
     @classmethod

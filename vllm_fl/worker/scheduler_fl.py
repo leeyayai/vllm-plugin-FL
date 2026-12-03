@@ -153,3 +153,28 @@ class AsyncSchedulerFL(_AsyncScheduler):
                 "(max_threads=8)."
             )
         super().__init__(*args, **kwargs)
+        self._base_max_num_scheduled_tokens = getattr(
+            self, "max_num_scheduled_tokens", None
+        )
+
+    def schedule(self, *args, **kwargs):
+        base_budget = self._base_max_num_scheduled_tokens
+        if base_budget is None or base_budget <= 2048:
+            return super().schedule(*args, **kwargs)
+
+        kv_usage = float(getattr(self.kv_cache_manager, "usage", 0.0) or 0.0)
+        if kv_usage >= 0.97:
+            step_budget = min(base_budget, 2048)
+        elif kv_usage >= 0.95:
+            step_budget = min(base_budget, 4096)
+        else:
+            step_budget = base_budget
+
+        min_decode_floor = max(len(self.running), 1)
+        step_budget = min(max(step_budget, min_decode_floor), base_budget)
+
+        self.max_num_scheduled_tokens = step_budget
+        try:
+            return super().schedule(*args, **kwargs)
+        finally:
+            self.max_num_scheduled_tokens = base_budget
