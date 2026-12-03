@@ -37,6 +37,7 @@ op_backends:
     - flagos
     - reference
   rotary_embedding:
+    - vendor:metax
     - flagos
     - reference
   topk_softmax:
