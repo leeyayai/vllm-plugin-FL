@@ -51,6 +51,7 @@ if _TopKTopPSampler is not None and _flaggems_top_p_sample_rej_fused_ is not Non
             and p is not None
             and not generators
             and logits.ndim == 2
+            and logits.shape[0] > 0
             and logits.is_cuda
             and getattr(self, "logprobs_mode", "raw_logits") in ("raw_logits", "raw_logprobs")
         )
@@ -58,13 +59,13 @@ if _TopKTopPSampler is not None and _flaggems_top_p_sample_rej_fused_ is not Non
     if _orig_forward_cuda is not None:
         def forward_cuda(self, logits, generators, k, p):
             if _can_use_fused(self, logits, generators, k, p):
-                return _flaggems_top_p_sample_rej_fused_(logits, p)
+                return _flaggems_top_p_sample_rej_fused_(logits, p), None
             return _orig_forward_cuda(self, logits, generators, k, p)
         _TopKTopPSampler.forward_cuda = forward_cuda
 
     if _orig_forward_native is not None:
         def forward_native(self, logits, generators, k, p):
             if _can_use_fused(self, logits, generators, k, p):
-                return _flaggems_top_p_sample_rej_fused_(logits, p)
+                return _flaggems_top_p_sample_rej_fused_(logits, p), None
             return _orig_forward_native(self, logits, generators, k, p)
         _TopKTopPSampler.forward_native = forward_native
