@@ -4,12 +4,6 @@
 FlagGems activation operator implementations.
 """
 
-# Copyright (c) 2026 BAAI. All rights reserved.
-
-"""
-FlagGems activation operator implementations.
-"""
-
 from __future__ import annotations
 
 import torch

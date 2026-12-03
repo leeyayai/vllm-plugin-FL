@@ -31,9 +31,11 @@ op_backends:
     - vendor:metax
   # All other ops: prefer FlagGems (Triton), fallback to reference (PyTorch native)
   silu_and_mul:
+    - vendor:metax
     - flagos
     - reference
   rms_norm:
+    - vendor:metax
     - flagos
     - reference
   rotary_embedding:
