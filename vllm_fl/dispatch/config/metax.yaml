@@ -72,6 +72,13 @@ flagos_blacklist:
   - copy_
   - to_copy
   - index
+  - index_select
+  - index_copy_
+  - index_copy
+  - index_add_
+  - index_add
+  - topk
+  - amax
   # Sampling fallback ops
   - sort
   - sort_stable
