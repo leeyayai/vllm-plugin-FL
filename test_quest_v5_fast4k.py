@@ -38,14 +38,20 @@ def test_update_decode_exact():
         assert torch.equal(st_ref.k_max[:64], st_dec.k_max[:64]), f"k_max mismatch at off={step_off}"
         assert torch.equal(st_ref._page_valid[:64], st_dec._page_valid[:64]), f"valid mismatch at off={step_off}"
 
-    # New page off=0 on blocks 64..95, and unvalidated off=3 on block 96 (must stay page_valid==0)
+    # New page off=0 on blocks 64..95, and unsummarized partial page off=3 on block 96 (must rebuild 0..3 & set valid=1)
     slots_new = torch.tensor([b * page_size for b in range(64, 96)] + [96 * page_size + 3], dtype=torch.int64, device=device)
+    st_ref.update(kc, slots_new, is_pure_decode=False)
     st_dec.update(kc, slots_new, is_pure_decode=True)
-    assert torch.all(st_dec._page_valid[64:96] == 1), "off=0 failed to set page_valid=1"
-    assert int(st_dec._page_valid[96].item()) == 0, "unvalidated off>0 must stay page_valid=0"
-    assert torch.equal(st_dec.k_min[64:96], kc[64:96, 0]), "off=0 k_min mismatch"
-    assert torch.equal(st_dec.k_max[64:96], kc[64:96, 0]), "off=0 k_max mismatch"
-    print("TEST 1 (update_decode O(1) vs 2-pass exact match): PASS!")
+    assert torch.all(st_dec._page_valid[64:97] == 1), "off=0 or rebuilt partial page failed to set page_valid=1"
+    assert torch.equal(st_dec.k_min[64:97], st_ref.k_min[64:97]), "off=0 or rebuilt partial page k_min mismatch"
+    assert torch.equal(st_dec.k_max[64:97], st_ref.k_max[64:97]), "off=0 or rebuilt partial page k_max mismatch"
+    # Verify subsequent decode on rebuilt block 96 (off=4) continues matching 2-pass exactly
+    slots_next = torch.tensor([96 * page_size + 4], dtype=torch.int64, device=device)
+    st_ref.update(kc, slots_next, is_pure_decode=False)
+    st_dec.update(kc, slots_next, is_pure_decode=True)
+    assert torch.equal(st_dec.k_min[96], st_ref.k_min[96]), "post-rebuild k_min mismatch"
+    assert torch.equal(st_dec.k_max[96], st_ref.k_max[96]), "post-rebuild k_max mismatch"
+    print("TEST 1 (update_decode O(1) + partial-page rebuild vs 2-pass exact match): PASS!")
 
 
 def test_select_and_bench():

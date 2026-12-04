@@ -142,26 +142,42 @@ def _update_page_summary_decode_kernel(
 
     if off == 0:
         for h in tl.static_range(0, H_KV):
-            k_new = tl.load(
+            k0 = tl.load(
                 key_cache_ptr + blk * stride_cb + h * stride_ch + d_offs
             )
-            dst_base = blk * stride_sb + h * stride_sh + d_offs
-            tl.store(k_min_ptr + dst_base, k_new)
-            tl.store(k_max_ptr + dst_base, k_new)
+            dst0 = blk * stride_sb + h * stride_sh + d_offs
+            tl.store(k_min_ptr + dst0, k0)
+            tl.store(k_max_ptr + dst0, k0)
         tl.store(page_valid_ptr + blk, 1)
     else:
         is_valid = tl.load(page_valid_ptr + blk) != 0
-        if not is_valid:
-            return
-        for h in tl.static_range(0, H_KV):
-            k_new = tl.load(
-                key_cache_ptr + blk * stride_cb + off * stride_cs + h * stride_ch + d_offs
-            ).to(tl.float32)
-            dst_base = blk * stride_sb + h * stride_sh + d_offs
-            cur_min = tl.load(k_min_ptr + dst_base).to(tl.float32)
-            cur_max = tl.load(k_max_ptr + dst_base).to(tl.float32)
-            tl.store(k_min_ptr + dst_base, tl.minimum(cur_min, k_new).to(tl.bfloat16))
-            tl.store(k_max_ptr + dst_base, tl.maximum(cur_max, k_new).to(tl.bfloat16))
+        if is_valid:
+            for h in tl.static_range(0, H_KV):
+                k_val = tl.load(
+                    key_cache_ptr + blk * stride_cb + off * stride_cs + h * stride_ch + d_offs
+                ).to(tl.float32)
+                dst1 = blk * stride_sb + h * stride_sh + d_offs
+                cur_min = tl.load(k_min_ptr + dst1).to(tl.float32)
+                cur_max = tl.load(k_max_ptr + dst1).to(tl.float32)
+                tl.store(k_min_ptr + dst1, tl.minimum(cur_min, k_val).to(tl.bfloat16))
+                tl.store(k_max_ptr + dst1, tl.maximum(cur_max, k_val).to(tl.bfloat16))
+        else:
+            # Cold path: externally loaded / unsummarized partial page -> rebuild 0..off
+            s_offs = tl.arange(0, PAGE_SIZE)
+            s_mask = s_offs <= off
+            for h in tl.static_range(0, H_KV):
+                base_c = blk * stride_cb + h * stride_ch
+                vals = tl.load(
+                    key_cache_ptr + base_c + s_offs[:, None] * stride_cs + d_offs[None, :],
+                    mask=s_mask[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                v_min = tl.min(tl.where(s_mask[:, None], vals, 1e30), axis=0)
+                v_max = tl.max(tl.where(s_mask[:, None], vals, -1e30), axis=0)
+                dst2 = blk * stride_sb + h * stride_sh + d_offs
+                tl.store(k_min_ptr + dst2, v_min.to(tl.bfloat16))
+                tl.store(k_max_ptr + dst2, v_max.to(tl.bfloat16))
+            tl.store(page_valid_ptr + blk, 1)
 
 
 @triton.jit
