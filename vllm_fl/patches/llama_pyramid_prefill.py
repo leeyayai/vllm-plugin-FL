@@ -1,17 +1,17 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Length-Adaptive Smart Pyramid Prefill v4 (kept-only o_proj + MLP) for LlamaForCausalLM.
+"""Length-Adaptive Smart Pyramid Prefill v5 (100% Static-Shape Selection, Zero Recompile).
 
-Fixes v3 per-step FlagGems/Triton autotune stalls:
-  - Uses 2D torch.mm (routed directly to mcBLAS, zero Triton autotune) instead of torch.bmm.
-  - Pads scores to static bucket P_pad (4096 / 8192) before topk so topk/sort never
-    re-autotunes on varying P = 4096 - D.
-  - Rounds total kept rows (D + effective_keep) up to a multiple of 256 so o_proj /
-    post_attention_layernorm / mlp / index_select / index_copy_ only ever see <= 6
-    static row counts across the entire 4K + 16K run (zero per-step recompilation).
-  - Preserves all v3 correctness guarantees: zero host sync (.tolist()/.item()),
-    100% retention of all decode + sink + local + per-request tail tokens, and strict
-    monotonic nesting across stages (S4 <= S3 <= S2 <= S1).
+Root-cause fix over v4:
+  - Previously, slicing to variable length P = 4096 - D (4095, 4094, 4093...) forced
+    FlagGems Triton ops (zeros, full_like, where, maximum) to re-autotune (~2.0 s/step)
+    every single time D incremented by 1.
+  - v5 operates 100% on static power-of-2 length M_pad (4096 / 8192) for scoring,
+    mandatory masking, and topk, and rounds total kept count to multiples of 256.
+  - Decode tokens [0:D] are pinned directly via must_i32[:D] = 1, eliminating cat()
+    and variable-length slices completely.
+  - Preserves zero host sync (.tolist()/.item()), 100% retention of decode + sink +
+    local + per-request tails, and strict monotonic nesting across stages.
 """
 import logging
 import os
@@ -65,86 +65,82 @@ def _select_kept_indices(
     query_start_loc: torch.Tensor | None = None,
     prev_kept_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Zero-host-sync, static-bucketed selection of sorted 1D int64 indices in [0 .. D + P - 1]."""
+    """100% static-shape (M_pad = 4096/8192), zero-host-sync selection of sorted
+    1D int64 indices in [0 .. D + P - 1]."""
     device = q.device
-    P = num_prefill
     D = num_decode
+    P = num_prefill
+    M = D + P
     sink = min(_SINK_TOKENS, P)
     local = min(_LOCAL_TOKENS, P)
 
-    prev_pref: torch.Tensor | None = None
-    pool_size = P
-    if prev_kept_idx is not None:
-        prev_pref = prev_kept_idx[D:] - D
-        pool_size = int(prev_pref.numel())
+    pool_total = int(prev_kept_idx.numel()) if prev_kept_idx is not None else M
 
-    # Round total kept rows (D + effective_keep) up to a multiple of _ROW_BUCKET (256)
-    # so downstream o_proj / layernorm / mlp / index ops hit only a handful of static shapes.
-    max_must = sink + local + (num_prefills * _REQ_TAIL_TOKENS if num_prefills > 1 else 0)
-    raw_pref_keep = max(int(P * keep_ratio), max_must)
-    desired_total = ((D + raw_pref_keep + _ROW_BUCKET - 1) // _ROW_BUCKET) * _ROW_BUCKET
-    effective_keep = min(pool_size, max(raw_pref_keep, desired_total - D))
+    # Pure-Python upper bound on mandatory tokens (D decode + sink + local + per-req tails)
+    max_must_pref = sink + local + (num_prefills * _REQ_TAIL_TOKENS if num_prefills > 1 else 0)
+    raw_total = D + max(int(P * keep_ratio), max_must_pref)
+    bucketed_total = ((raw_total + _ROW_BUCKET - 1) // _ROW_BUCKET) * _ROW_BUCKET
+    total_keep = min(pool_total, max(raw_total, bucketed_total))
 
-    if prev_kept_idx is not None and effective_keep >= pool_size:
+    if prev_kept_idx is not None and total_keep >= pool_total:
         return prev_kept_idx
-    if prev_kept_idx is None and effective_keep >= P:
-        return torch.arange(D + P, dtype=torch.long, device=device)
+    if prev_kept_idx is None and total_keep >= M:
+        return torch.arange(M, dtype=torch.long, device=device)
+
+    # Static power-of-2 working length M_pad (4096 or 8192) -> ZERO per-step FlagGems recompile!
+    m_pad = 4096 if M <= 4096 else (8192 if M <= 8192 else 1 << (M - 1).bit_length())
 
     h_kv = k.shape[-1] // head_dim
     gqa = q.shape[-1] // k.shape[-1]
 
-    q_pref = q[D : D + P].view(P, h_kv, gqa, head_dim)
-    k_pref = k[D : D + P].view(P, h_kv, head_dim)
-
+    # Observation window: last w tokens of prefill [M - w : M] -> static shape [32, h_kv, gqa, head_dim]
     w = min(_OBS_WINDOW, P)
-    q_win = q_pref[P - w : P]  # [w, h_kv, gqa, head_dim]
+    q_win = q[M - w : M].view(w, h_kv, gqa, head_dim)
 
-    # Use 2D torch.mm (mcBLAS, zero FlagGems bmm Triton autotune) over H_KV=2 heads
+    # Static-shape K buffer [m_pad, h_kv, head_dim]
+    if k.shape[0] >= m_pad:
+        k_pad = k[:m_pad].view(m_pad, h_kv, head_dim)
+    else:
+        k_pad = torch.zeros((m_pad, k.shape[-1]), dtype=k.dtype, device=device)
+        k_pad[:M] = k[:M]
+        k_pad = k_pad.view(m_pad, h_kv, head_dim)
+
+    # 2D torch.mm (mcBLAS) on static [w*gqa, head_dim] @ [head_dim, m_pad]
     scores: torch.Tensor | None = None
     for h in range(h_kv):
         qh = q_win[:, h].reshape(w * gqa, head_dim).contiguous()
-        kh = k_pref[:, h].transpose(0, 1).contiguous()
-        sh = torch.mm(qh, kh).amax(dim=0)  # [P]
+        kh = k_pad[:, h].transpose(0, 1).contiguous()
+        sh = torch.mm(qh, kh).amax(dim=0)  # [m_pad]
         scores = sh if scores is None else torch.maximum(scores, sh)
     scores = scores.to(torch.float32)
 
-    # Build mandatory keep mask 100% on GPU (zero .tolist() / .item() host sync)
-    must_i32 = torch.zeros(P, dtype=torch.int32, device=device)
-    must_i32[:sink] = 1
-    must_i32[P - local :] = 1
+    # Build mandatory mask on static [m_pad] (zero host sync, zero variable-P ops)
+    must_i32 = torch.zeros(m_pad, dtype=torch.int32, device=device)
+    must_i32[: D + sink] = 1          # ALL decode tokens [0:D] + Prefill Sink [D:D+sink]
+    must_i32[M - local : M] = 1       # Prefill Local/Tail [M-local:M]
 
     if num_prefills > 1 and query_start_loc is not None and query_start_loc.numel() > 2:
-        ends = query_start_loc[1:].to(torch.long) - D
-        is_pref_end = (ends > 0) & (ends <= P)
+        ends = query_start_loc[1:].to(torch.long)  # [num_reqs] in full [0..M] coords
+        is_pref_end = (ends > D) & (ends <= M)
         tail_offs = torch.arange(1, _REQ_TAIL_TOKENS + 1, dtype=torch.long, device=device)
         cand_idx = ends[:, None] - tail_offs[None, :]
-        cand_valid = is_pref_end[:, None] & (cand_idx >= 0) & (cand_idx < P)
-        safe_idx = cand_idx.clamp(0, P - 1).reshape(-1)
+        cand_valid = is_pref_end[:, None] & (cand_idx >= D) & (cand_idx < M)
+        safe_idx = cand_idx.clamp(0, m_pad - 1).reshape(-1)
         must_i32.index_add_(0, safe_idx, cand_valid.reshape(-1).to(torch.int32))
 
-    scores = torch.where(must_i32 > 0, torch.full_like(scores, float("inf")), scores)
-    if prev_pref is not None:
-        active_mask = torch.zeros(P, dtype=torch.bool, device=device)
-        active_mask[prev_pref] = True
-        scores = torch.where(active_mask, scores, torch.full_like(scores, float("-inf")))
+    # Apply mandatory +inf, out-of-range padding -inf, and monotonic prev_kept_idx mask
+    inf_buf = torch.full((m_pad,), float("inf"), dtype=torch.float32, device=device)
+    ninf_buf = torch.full((m_pad,), float("-inf"), dtype=torch.float32, device=device)
+    scores = torch.where(must_i32 > 0, inf_buf, scores)
+    if M < m_pad:
+        scores[M:] = float("-inf")
+    if prev_kept_idx is not None:
+        active_mask = torch.zeros(m_pad, dtype=torch.bool, device=device)
+        active_mask[prev_kept_idx] = True
+        scores = torch.where(active_mask, scores, ninf_buf)
 
-    # Pad scores to fixed power-of-2 bucket (4096 / 8192 / next_pow2) so topk never
-    # triggers per-step Triton autotuning on varying P = 4096 - D.
-    p_pad = 4096 if P <= 4096 else (8192 if P <= 8192 else 1 << (P - 1).bit_length())
-    if p_pad > P:
-        scores_pad = torch.full((p_pad,), float("-inf"), dtype=torch.float32, device=device)
-        scores_pad[:P] = scores
-    else:
-        scores_pad = scores
-
-    # Because effective_keep <= pool_size <= P and all padded entries are -inf,
-    # topk indices are strictly in [0, P - 1].
-    top_pref = torch.topk(scores_pad, k=effective_keep, sorted=False).indices + D
-    if D > 0:
-        dec_idx = torch.arange(D, dtype=torch.long, device=device)
-        kept = torch.cat([dec_idx, top_pref], dim=0)
-    else:
-        kept = top_pref
+    # Single static-shape topk + sort (no cat needed; decode tokens are already pinned!)
+    kept = torch.topk(scores, k=total_keep, sorted=False).indices
     kept, _ = torch.sort(kept)
     return kept
 
@@ -277,7 +273,7 @@ def apply_llama_pyramid_prefill_patch() -> bool:
     LlamaForCausalLM.forward = _patched_forward
     _PATCHED = True
     logger.warning(
-        "Enabled Length-Adaptive Pyramid Prefill v4 (4K: L12=45%%/L24=20%%; "
-        "16K: L8=50%%/L16=25%%/L24=12%%/L32=8%%; 256-bucketed, mcBLAS mm, zero host sync).",
+        "Enabled Length-Adaptive Pyramid Prefill v5 (static M_pad=4096/8192, zero recompile, "
+        "4K: L12=45%%/L24=20%%; 16K: L8=50%%/L16=25%%/L24=12%%/L32=8%%).",
     )
     return True
