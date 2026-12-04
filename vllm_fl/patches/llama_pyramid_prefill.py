@@ -145,6 +145,9 @@ def _select_kept_indices(
     return kept
 
 
+_PROBE_STEP = 0
+
+
 def _pyramid_prefill_model_forward(
     model: Any,
     input_ids: torch.Tensor | None,
@@ -157,6 +160,15 @@ def _pyramid_prefill_model_forward(
     query_start_loc: torch.Tensor | None,
 ) -> torch.Tensor:
     """Eager forward through LlamaModel with length-adaptive kept-only o_proj + MLP."""
+    global _PROBE_STEP
+    do_probe = _PROBE_STEP < 3
+    if do_probe:
+        import time
+        _PROBE_STEP += 1
+        t_qkv = t_attn = t_gather = t_omlp = t_scatter = t_sel = 0.0
+        torch.cuda.synchronize()
+        t_all = time.perf_counter()
+
     if inputs_embeds is not None:
         hidden_states = inputs_embeds
     else:
@@ -166,6 +178,9 @@ def _pyramid_prefill_model_forward(
     schedule = get_pyramid_schedule(max_query_len)
 
     for idx, layer in enumerate(model.layers):
+        if do_probe:
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
         if residual is None:
             residual = hidden_states
             hidden_states = layer.input_layernorm(hidden_states)
@@ -176,31 +191,71 @@ def _pyramid_prefill_model_forward(
         qkv, _ = attn.qkv_proj(hidden_states)
         q, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
         q, k = attn.rotary_emb(positions, q, k)
+        if do_probe:
+            torch.cuda.synchronize()
+            t1 = time.perf_counter()
+            t_qkv += (t1 - t0) * 1e3
+
         attn_output = attn.attn(q, k, v)
+        if do_probe:
+            torch.cuda.synchronize()
+            t2 = time.perf_counter()
+            t_attn += (t2 - t1) * 1e3
 
         if kept_idx is None:
             attn_out, _ = attn.o_proj(attn_output)
             hidden_states, residual = layer.post_attention_layernorm(attn_out, residual)
             hidden_states = layer.mlp(hidden_states)
+            if do_probe:
+                torch.cuda.synchronize()
+                t3 = time.perf_counter()
+                t_omlp += (t3 - t2) * 1e3
         else:
             attn_kept = attn_output.index_select(0, kept_idx)
             res_kept = residual.index_select(0, kept_idx)
+            if do_probe:
+                torch.cuda.synchronize()
+                tg = time.perf_counter()
+                t_gather += (tg - t2) * 1e3
             o_kept, _ = attn.o_proj(attn_kept)
             hs_kept, res_kept = layer.post_attention_layernorm(o_kept, res_kept)
             mlp_kept = layer.mlp(hs_kept)
+            if do_probe:
+                torch.cuda.synchronize()
+                to = time.perf_counter()
+                t_omlp += (to - tg) * 1e3
             hidden_states.zero_()
             hidden_states.index_copy_(0, kept_idx, mlp_kept)
             residual.index_copy_(0, kept_idx, res_kept)
+            if do_probe:
+                torch.cuda.synchronize()
+                ts = time.perf_counter()
+                t_scatter += (ts - to) * 1e3
 
         next_ratio = schedule.get(idx)
         if next_ratio is not None:
+            if do_probe:
+                torch.cuda.synchronize()
+                ts0 = time.perf_counter()
             head_dim = getattr(attn, "head_dim", None) or getattr(attn.attn, "head_size", 128)
             kept_idx = _select_kept_indices(
                 q, k, head_dim, num_decode, num_prefill, num_prefills, next_ratio, query_start_loc,
                 prev_kept_idx=kept_idx,
             )
+            if do_probe:
+                torch.cuda.synchronize()
+                t_sel += (time.perf_counter() - ts0) * 1e3
 
     hidden_states, _ = model.norm(hidden_states, residual)
+    if do_probe:
+        torch.cuda.synchronize()
+        tot_ms = (time.perf_counter() - t_all) * 1e3
+        logger.warning(
+            "[PYRAMID_PROBE #%d] D=%d P=%d n_pref=%d max_q=%d | "
+            "TOTAL=%.1fms | qkv+rope=%.1f | attn=%.1f | gather=%.1f | o+mlp=%.1f | scatter=%.1f | select=%.1f",
+            _PROBE_STEP, num_decode, num_prefill, num_prefills, max_query_len,
+            tot_ms, t_qkv, t_attn, t_gather, t_omlp, t_scatter, t_sel,
+        )
     return hidden_states
 
 
