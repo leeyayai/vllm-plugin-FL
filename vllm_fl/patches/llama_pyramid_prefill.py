@@ -1,20 +1,17 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Length-Adaptive Smart Pyramid Prefill (kept-only o_proj + MLP) for LlamaForCausalLM.
+"""Length-Adaptive Smart Pyramid Prefill v4 (kept-only o_proj + MLP) for LlamaForCausalLM.
 
-Design:
-  - Triggers ONLY on long prefill steps (num_prefills > 0, num_prefill_tokens >= 1536,
-    max_query_len > 1024):
-      * Pure Decode (FULL CUDAGraph) takes the 100% untouched compiled path.
-      * Short prompts (e.g. math_500 max 272 tok) take the 100% untouched path (0 accuracy impact).
-      * Length-adaptive pyramid schedules:
-          - 4K bucket (max_q <= 4096): L12=45%, L24=20% (higher retention for dense 4K prompts).
-          - 16K+ bucket (max_q > 4096): L8=50%, L16=25%, L24=12%, L32=8% (smooth 4-stage decay).
-  - Keeps QKV + Attention full so every KV cache slot is written cleanly (zero stale-KV holes,
-    100% compatible with Quest v5_fast4k Decode).
-  - Zero GPU-to-CPU sync (.tolist()/.item() eliminated completely) and mathematically
-    guarantees every Decode token, Sink (64), Local (192), and every prefill request's
-    last 16 tokens are retained even in heavy multi-prefill batches.
+Fixes v3 per-step FlagGems/Triton autotune stalls:
+  - Uses 2D torch.mm (routed directly to mcBLAS, zero Triton autotune) instead of torch.bmm.
+  - Pads scores to static bucket P_pad (4096 / 8192) before topk so topk/sort never
+    re-autotunes on varying P = 4096 - D.
+  - Rounds total kept rows (D + effective_keep) up to a multiple of 256 so o_proj /
+    post_attention_layernorm / mlp / index_select / index_copy_ only ever see <= 6
+    static row counts across the entire 4K + 16K run (zero per-step recompilation).
+  - Preserves all v3 correctness guarantees: zero host sync (.tolist()/.item()),
+    100% retention of all decode + sink + local + per-request tail tokens, and strict
+    monotonic nesting across stages (S4 <= S3 <= S2 <= S1).
 """
 import logging
 import os
@@ -42,6 +39,7 @@ _REQ_TAIL_TOKENS = 16
 _OBS_WINDOW = 32
 _MIN_PREFILL_TOKENS = 1536
 _MIN_MAX_QUERY_LEN = 1024
+_ROW_BUCKET = 256
 
 _PATCHED = False
 
@@ -67,12 +65,7 @@ def _select_kept_indices(
     query_start_loc: torch.Tensor | None = None,
     prev_kept_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Zero-host-sync selection of sorted 1D int64 indices in [0 .. D + P - 1].
-    Guarantees:
-      - 100% retention of all decode tokens, Sink (64), Local (192), and
-        the last 16 tokens of every prefill request in multi-prefill batches.
-      - Strict monotonic nesting: when prev_kept_idx is provided, candidates are
-        restricted to prev_kept_idx so previously pruned tokens are NEVER re-selected."""
+    """Zero-host-sync, static-bucketed selection of sorted 1D int64 indices in [0 .. D + P - 1]."""
     device = q.device
     P = num_prefill
     D = num_decode
@@ -82,15 +75,16 @@ def _select_kept_indices(
     prev_pref: torch.Tensor | None = None
     pool_size = P
     if prev_kept_idx is not None:
-        # kept_idx is sorted with all D decode tokens [0..D-1] at positions [0..D-1]
         prev_pref = prev_kept_idx[D:] - D
         pool_size = int(prev_pref.numel())
 
-    # Pure-Python upper bound on mandatory prefill tokens (zero GPU sync):
-    # guarantees effective_keep >= actual count of must_keep tokens so topk NEVER
-    # drops any mandatory sink, local, or per-request tail token.
+    # Round total kept rows (D + effective_keep) up to a multiple of _ROW_BUCKET (256)
+    # so downstream o_proj / layernorm / mlp / index ops hit only a handful of static shapes.
     max_must = sink + local + (num_prefills * _REQ_TAIL_TOKENS if num_prefills > 1 else 0)
-    effective_keep = min(pool_size, max(int(P * keep_ratio), max_must))
+    raw_pref_keep = max(int(P * keep_ratio), max_must)
+    desired_total = ((D + raw_pref_keep + _ROW_BUCKET - 1) // _ROW_BUCKET) * _ROW_BUCKET
+    effective_keep = min(pool_size, max(raw_pref_keep, desired_total - D))
+
     if prev_kept_idx is not None and effective_keep >= pool_size:
         return prev_kept_idx
     if prev_kept_idx is None and effective_keep >= P:
@@ -104,9 +98,15 @@ def _select_kept_indices(
 
     w = min(_OBS_WINDOW, P)
     q_win = q_pref[P - w : P]  # [w, h_kv, gqa, head_dim]
-    q_mat = q_win.permute(1, 0, 2, 3).reshape(h_kv, w * gqa, head_dim)
-    k_mat = k_pref.permute(1, 2, 0)
-    scores = torch.bmm(q_mat, k_mat).amax(dim=(0, 1)).to(torch.float32)  # [P]
+
+    # Use 2D torch.mm (mcBLAS, zero FlagGems bmm Triton autotune) over H_KV=2 heads
+    scores: torch.Tensor | None = None
+    for h in range(h_kv):
+        qh = q_win[:, h].reshape(w * gqa, head_dim).contiguous()
+        kh = k_pref[:, h].transpose(0, 1).contiguous()
+        sh = torch.mm(qh, kh).amax(dim=0)  # [P]
+        scores = sh if scores is None else torch.maximum(scores, sh)
+    scores = scores.to(torch.float32)
 
     # Build mandatory keep mask 100% on GPU (zero .tolist() / .item() host sync)
     must_i32 = torch.zeros(P, dtype=torch.int32, device=device)
@@ -114,10 +114,10 @@ def _select_kept_indices(
     must_i32[P - local :] = 1
 
     if num_prefills > 1 and query_start_loc is not None and query_start_loc.numel() > 2:
-        ends = query_start_loc[1:].to(torch.long) - D  # [num_reqs]
+        ends = query_start_loc[1:].to(torch.long) - D
         is_pref_end = (ends > 0) & (ends <= P)
         tail_offs = torch.arange(1, _REQ_TAIL_TOKENS + 1, dtype=torch.long, device=device)
-        cand_idx = ends[:, None] - tail_offs[None, :]  # [num_reqs, 16]
+        cand_idx = ends[:, None] - tail_offs[None, :]
         cand_valid = is_pref_end[:, None] & (cand_idx >= 0) & (cand_idx < P)
         safe_idx = cand_idx.clamp(0, P - 1).reshape(-1)
         must_i32.index_add_(0, safe_idx, cand_valid.reshape(-1).to(torch.int32))
@@ -128,7 +128,18 @@ def _select_kept_indices(
         active_mask[prev_pref] = True
         scores = torch.where(active_mask, scores, torch.full_like(scores, float("-inf")))
 
-    top_pref = torch.topk(scores, k=effective_keep, sorted=False).indices + D
+    # Pad scores to fixed power-of-2 bucket (4096 / 8192 / next_pow2) so topk never
+    # triggers per-step Triton autotuning on varying P = 4096 - D.
+    p_pad = 4096 if P <= 4096 else (8192 if P <= 8192 else 1 << (P - 1).bit_length())
+    if p_pad > P:
+        scores_pad = torch.full((p_pad,), float("-inf"), dtype=torch.float32, device=device)
+        scores_pad[:P] = scores
+    else:
+        scores_pad = scores
+
+    # Because effective_keep <= pool_size <= P and all padded entries are -inf,
+    # topk indices are strictly in [0, P - 1].
+    top_pref = torch.topk(scores_pad, k=effective_keep, sorted=False).indices + D
     if D > 0:
         dec_idx = torch.arange(D, dtype=torch.long, device=device)
         kept = torch.cat([dec_idx, top_pref], dim=0)
@@ -159,21 +170,18 @@ def _pyramid_prefill_model_forward(
     schedule = get_pyramid_schedule(max_query_len)
 
     for idx, layer in enumerate(model.layers):
-        # 1. Input LayerNorm
         if residual is None:
             residual = hidden_states
             hidden_states = layer.input_layernorm(hidden_states)
         else:
             hidden_states, residual = layer.input_layernorm(hidden_states, residual)
 
-        # 2. QKV + RoPE + Attention (full tokens -> clean hole-free KV cache)
         attn = layer.self_attn
         qkv, _ = attn.qkv_proj(hidden_states)
         q, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
         q, k = attn.rotary_emb(positions, q, k)
         attn_output = attn.attn(q, k, v)
 
-        # 3. o_proj + post_attention_layernorm + MLP
         if kept_idx is None:
             attn_out, _ = attn.o_proj(attn_output)
             hidden_states, residual = layer.post_attention_layernorm(attn_out, residual)
@@ -188,7 +196,6 @@ def _pyramid_prefill_model_forward(
             hidden_states.index_copy_(0, kept_idx, mlp_kept)
             residual.index_copy_(0, kept_idx, res_kept)
 
-        # 4. At pyramid boundary layers, compute kept_idx for next stage
         next_ratio = schedule.get(idx)
         if next_ratio is not None:
             head_dim = getattr(attn, "head_dim", None) or getattr(attn.attn, "head_size", 128)
@@ -270,10 +277,7 @@ def apply_llama_pyramid_prefill_patch() -> bool:
     LlamaForCausalLM.forward = _patched_forward
     _PATCHED = True
     logger.warning(
-        "Enabled Length-Adaptive Pyramid Prefill (4K: L12=45%%/L24=20%%; "
-        "16K: L8=50%%/L16=25%%/L24=12%%/L32=8%%) for LlamaForCausalLM "
-        "(prefill >= %d tok, max_q > %d, zero host sync).",
-        _MIN_PREFILL_TOKENS,
-        _MIN_MAX_QUERY_LEN,
+        "Enabled Length-Adaptive Pyramid Prefill v4 (4K: L12=45%%/L24=20%%; "
+        "16K: L8=50%%/L16=25%%/L24=12%%/L32=8%%; 256-bucketed, mcBLAS mm, zero host sync).",
     )
     return True
