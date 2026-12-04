@@ -172,6 +172,11 @@ def register_model():
     register_router()
 
     _register_gdn_packed_decode_patch()
+    try:
+        from vllm_fl.patches.llama_pyramid_prefill import apply_llama_pyramid_prefill_patch
+        apply_llama_pyramid_prefill_patch()
+    except Exception as _exc:
+        logger.debug("Llama pyramid prefill patch skipped: %s", _exc)
 
     # Register GLM-5 (GlmMoeDsa) — config not yet upstream
     try:
