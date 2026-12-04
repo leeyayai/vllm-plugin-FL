@@ -815,7 +815,17 @@ class FlashAttentionImpl(AttentionImpl):
                     else:
                         self._quest_disabled = True
                 if self._quest_state is not None:
-                    self._quest_state.update(key_cache, attn_metadata.slot_mapping)
+                    is_pure_dec_1tok = (
+                        attn_metadata.num_prefills == 0
+                        and attn_metadata.num_decodes > 0
+                        and attn_metadata.num_decode_tokens == attn_metadata.num_decodes
+                        and attn_metadata.slot_mapping.shape[0] == attn_metadata.num_decode_tokens
+                    )
+                    self._quest_state.update(
+                        key_cache,
+                        attn_metadata.slot_mapping,
+                        is_pure_decode=is_pure_dec_1tok,
+                    )
 
         if self.kv_cache_dtype.startswith("fp8"):
             # queries are quantized in the attention layer
@@ -896,6 +906,12 @@ class FlashAttentionImpl(AttentionImpl):
                         and dec_bt.shape[1] >= self._quest_state.passthrough_pages
                         and attn_metadata.decode_max_seq_len
                         <= 1088 * self._quest_state.page_size
+                        and (
+                            attn_metadata.num_prefills == 0
+                            or attn_metadata.decode_max_seq_len
+                            > self._quest_state.passthrough_pages
+                            * self._quest_state.page_size
+                        )
                     ):
                         dec_bt, dec_lens = self._quest_state.select_compact(
                             decode_query, dec_bt, dec_lens

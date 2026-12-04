@@ -114,6 +114,57 @@ def _update_page_summary_kernel(
 
 
 @triton.jit
+def _update_page_summary_decode_kernel(
+    key_cache_ptr,  # [num_blocks, PAGE_SIZE, H_KV, D] bf16
+    k_min_ptr,      # [num_blocks, H_KV, D] bf16
+    k_max_ptr,      # [num_blocks, H_KV, D] bf16
+    page_valid_ptr, # [num_blocks] int8
+    slot_map_ptr,   # [N] int64
+    num_tokens,
+    stride_cb, stride_cs, stride_ch,
+    stride_sb, stride_sh,
+    H_KV: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+):
+    """Single-pass O(1) incremental page summary update for pure 1-token-per-req decode.
+    Eliminates _mark_block_max_off_kernel and avoids rescanning up to 16 tokens/page."""
+    tok = tl.program_id(0)
+    if tok >= num_tokens:
+        return
+    slot = tl.load(slot_map_ptr + tok)
+    if slot < 0:
+        return
+
+    blk = (slot // PAGE_SIZE).to(tl.int64)
+    off = (slot % PAGE_SIZE).to(tl.int32)
+    d_offs = tl.arange(0, HEAD_DIM)
+
+    if off == 0:
+        for h in tl.static_range(0, H_KV):
+            k_new = tl.load(
+                key_cache_ptr + blk * stride_cb + h * stride_ch + d_offs
+            )
+            dst_base = blk * stride_sb + h * stride_sh + d_offs
+            tl.store(k_min_ptr + dst_base, k_new)
+            tl.store(k_max_ptr + dst_base, k_new)
+        tl.store(page_valid_ptr + blk, 1)
+    else:
+        is_valid = tl.load(page_valid_ptr + blk) != 0
+        if not is_valid:
+            return
+        for h in tl.static_range(0, H_KV):
+            k_new = tl.load(
+                key_cache_ptr + blk * stride_cb + off * stride_cs + h * stride_ch + d_offs
+            ).to(tl.float32)
+            dst_base = blk * stride_sb + h * stride_sh + d_offs
+            cur_min = tl.load(k_min_ptr + dst_base).to(tl.float32)
+            cur_max = tl.load(k_max_ptr + dst_base).to(tl.float32)
+            tl.store(k_min_ptr + dst_base, tl.minimum(cur_min, k_new).to(tl.bfloat16))
+            tl.store(k_max_ptr + dst_base, tl.maximum(cur_max, k_new).to(tl.bfloat16))
+
+
+@triton.jit
 def _quest_score_pages_fused_kernel(
     q_ptr,          # [B, H_KV, GQA, D] bf16
     k_min_ptr,      # [num_blocks, H_KV, D] bf16
@@ -135,9 +186,10 @@ def _quest_score_pages_fused_kernel(
     H_KV: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_P: tl.constexpr,
+    TILES_PER_CTA: tl.constexpr,
 ):
     b = tl.program_id(0)
-    p_tile = tl.program_id(1)
+    cta_tile = tl.program_id(1)
 
     seq_len = tl.load(seq_lens_ptr + b)
     n_pages = tl.cdiv(seq_len, PAGE_SIZE)
@@ -146,47 +198,52 @@ def _quest_score_pages_fused_kernel(
     if n_pages <= PASSTHROUGH_P:
         return
 
-    p_offs = p_tile * BLOCK_P + tl.arange(0, BLOCK_P)
-    col_mask = p_offs < score_cols
-    p_valid = (p_offs < n_pages) & col_mask
-    blk_ids = tl.load(bt_ptr + b * stride_bt_b + p_offs, mask=p_valid, other=0)
+    base_p = cta_tile * (BLOCK_P * TILES_PER_CTA)
+    if base_p >= n_pages:
+        return
 
     d_offs = tl.arange(0, HEAD_DIM)
     g_offs = tl.arange(0, 16)
     g_mask = g_offs < GQA
 
-    page_score = tl.full((BLOCK_P,), -1e30, dtype=tl.float32)
+    for t in tl.static_range(0, TILES_PER_CTA):
+        p_offs = base_p + t * BLOCK_P + tl.arange(0, BLOCK_P)
+        col_mask = p_offs < score_cols
+        p_valid = (p_offs < n_pages) & col_mask
+        blk_ids = tl.load(bt_ptr + b * stride_bt_b + p_offs, mask=p_valid, other=0)
 
-    for h in tl.static_range(0, H_KV):
-        q = tl.load(
-            q_ptr + b * stride_qb + h * stride_qh + g_offs[:, None] * stride_qg + d_offs[None, :],
-            mask=g_mask[:, None], other=0.0,
-        ).to(tl.float32)
-        qp = tl.maximum(q, 0.0).to(tl.bfloat16)
-        qn = tl.minimum(q, 0.0).to(tl.bfloat16)
+        page_score = tl.full((BLOCK_P,), -1e30, dtype=tl.float32)
 
-        kmin = tl.load(
-            k_min_ptr + blk_ids[:, None] * stride_kb + h * stride_kh + d_offs[None, :],
-            mask=p_valid[:, None], other=0.0,
-        ).to(tl.bfloat16)
-        kmax = tl.load(
-            k_max_ptr + blk_ids[:, None] * stride_kb + h * stride_kh + d_offs[None, :],
-            mask=p_valid[:, None], other=0.0,
-        ).to(tl.bfloat16)
+        for h in tl.static_range(0, H_KV):
+            q = tl.load(
+                q_ptr + b * stride_qb + h * stride_qh + g_offs[:, None] * stride_qg + d_offs[None, :],
+                mask=g_mask[:, None], other=0.0,
+            ).to(tl.float32)
+            qp = tl.maximum(q, 0.0).to(tl.bfloat16)
+            qn = tl.minimum(q, 0.0).to(tl.bfloat16)
 
-        ub = tl.dot(kmax, tl.trans(qp)) + tl.dot(kmin, tl.trans(qn))
-        ub = tl.where(g_mask[None, :], ub, -1e30)
-        page_score = tl.maximum(page_score, tl.max(ub, axis=1))
+            kmin = tl.load(
+                k_min_ptr + blk_ids[:, None] * stride_kb + h * stride_kh + d_offs[None, :],
+                mask=p_valid[:, None], other=0.0,
+            ).to(tl.bfloat16)
+            kmax = tl.load(
+                k_max_ptr + blk_ids[:, None] * stride_kb + h * stride_kh + d_offs[None, :],
+                mask=p_valid[:, None], other=0.0,
+            ).to(tl.bfloat16)
 
-    summary_ok = tl.load(page_valid_ptr + blk_ids, mask=p_valid, other=0) != 0
-    page_score = tl.where(summary_ok, page_score, 1e19)
+            ub = tl.dot(kmax, tl.trans(qp)) + tl.dot(kmin, tl.trans(qn))
+            ub = tl.where(g_mask[None, :], ub, -1e30)
+            page_score = tl.maximum(page_score, tl.max(ub, axis=1))
 
-    is_last = p_offs == (n_pages - 1)
-    is_anchor = (p_offs < SINK_PAGES) | ((p_offs >= (n_pages - LOCAL_PAGES)) & (~is_last))
-    page_score = tl.where(is_anchor, 1e20, page_score)
-    page_score = tl.where(p_valid & (~is_last), page_score, -1e30)
+        summary_ok = tl.load(page_valid_ptr + blk_ids, mask=p_valid, other=0) != 0
+        page_score = tl.where(summary_ok, page_score, 1e19)
 
-    tl.store(scores_ptr + b * stride_sc_b + p_offs, page_score, mask=col_mask)
+        is_last = p_offs == (n_pages - 1)
+        is_anchor = (p_offs < SINK_PAGES) | ((p_offs >= (n_pages - LOCAL_PAGES)) & (~is_last))
+        page_score = tl.where(is_anchor, 1e20, page_score)
+        page_score = tl.where(p_valid & (~is_last), page_score, -1e30)
+
+        tl.store(scores_ptr + b * stride_sc_b + p_offs, page_score, mask=col_mask)
 
 
 @triton.jit
@@ -289,9 +346,25 @@ class QuestPageSummaryState:
         self._block_max_off = torch.full((num_blocks,), -1, dtype=torch.int32, device=device)
         self._workspaces: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
-    def update(self, key_cache: torch.Tensor, slot_mapping: torch.Tensor) -> None:
+    def update(
+        self,
+        key_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        is_pure_decode: bool = False,
+    ) -> None:
         num_tokens = slot_mapping.shape[0]
         if num_tokens <= 0:
+            return
+        if is_pure_decode:
+            _update_page_summary_decode_kernel[(num_tokens,)](
+                key_cache, self.k_min, self.k_max, self._page_valid, slot_mapping, num_tokens,
+                key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
+                self.k_min.stride(0), self.k_min.stride(1),
+                H_KV=key_cache.shape[2],
+                HEAD_DIM=key_cache.shape[3],
+                PAGE_SIZE=self.page_size,
+                num_warps=1,
+            )
             return
         _mark_block_max_off_kernel[(num_tokens,)](
             slot_mapping, self._block_max_off, num_tokens,
@@ -332,7 +405,8 @@ class QuestPageSummaryState:
 
         q4 = q.view(B, H_KV, GQA, D)
         BLOCK_P = 32
-        _quest_score_pages_fused_kernel[(B, triton.cdiv(score_cols, BLOCK_P))](
+        TILES_PER_CTA = 4
+        _quest_score_pages_fused_kernel[(B, triton.cdiv(score_cols, BLOCK_P * TILES_PER_CTA))](
             q4, self.k_min, self.k_max, self._page_valid, decode_bt, decode_seq_lens, scores_buf,
             q4.stride(0), q4.stride(1), q4.stride(2),
             self.k_min.stride(0), self.k_min.stride(1),
@@ -346,6 +420,7 @@ class QuestPageSummaryState:
             H_KV=H_KV,
             HEAD_DIM=D,
             BLOCK_P=BLOCK_P,
+            TILES_PER_CTA=TILES_PER_CTA,
             num_warps=4,
         )
 
