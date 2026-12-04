@@ -663,6 +663,11 @@ class FlashAttentionImpl(AttentionImpl):
         self.vllm_flash_attn_version = get_flash_attn_version()
         # Cache the batch invariant result for use in forward passes
         self.batch_invariant_enabled = _bi_mode
+        self._quest_state = None
+        self._quest_disabled = False
+        cls_t = type(self)
+        self._quest_fallback_idx = getattr(cls_t, "_quest_layer_seq", 0)
+        cls_t._quest_layer_seq = self._quest_fallback_idx + 1
 
         if get_kv_quant_mode(self.kv_cache_dtype) != KVQuantMode.NONE and not flash_attn_supports_fp8():
             raise NotImplementedError(
@@ -774,6 +779,43 @@ class FlashAttentionImpl(AttentionImpl):
                 layer._k_scale,
                 layer._v_scale,
             )
+            # Quest page-summary update for eligible BF16 GQA decoder layers
+            if (
+                not self._quest_disabled
+                and self.kv_cache_dtype == "auto"
+                and self.attn_type == AttentionType.DECODER
+                and self.sliding_window == (-1, -1)
+                and self.alibi_slopes is None
+                and self.sinks is None
+                and key_cache.dtype == torch.bfloat16
+                and key_cache.ndim == 4
+            ):
+                if self._quest_state is None:
+                    from .ops.quest_page_select import (
+                        QuestPageSummaryState,
+                        get_pyramid_k_budget,
+                        is_quest_enabled,
+                        parse_layer_idx,
+                    )
+                    lidx = parse_layer_idx(layer, self._quest_fallback_idx)
+                    page_sz = key_cache.shape[1]
+                    if (
+                        is_quest_enabled()
+                        and get_pyramid_k_budget(lidx, page_sz) > 0
+                        and self.num_queries_per_kv <= 16
+                    ):
+                        self._quest_state = QuestPageSummaryState(
+                            lidx,
+                            key_cache.shape[0],
+                            key_cache.shape[2],
+                            key_cache.shape[3],
+                            page_sz,
+                            key_cache.device,
+                        )
+                    else:
+                        self._quest_disabled = True
+                if self._quest_state is not None:
+                    self._quest_state.update(key_cache, attn_metadata.slot_mapping)
 
         if self.kv_cache_dtype.startswith("fp8"):
             # queries are quantized in the attention layer
@@ -844,12 +886,26 @@ class FlashAttentionImpl(AttentionImpl):
                     decode_query = reshape_query_for_spec_decode(
                         decode_query, attn_metadata.num_decodes
                     )
+                    dec_bt = attn_metadata.decode_block_table
+                    dec_lens = attn_metadata.decode_seq_lens
+                    if (
+                        self._quest_state is not None
+                        and decode_query.ndim == 4
+                        and decode_query.shape[1] == 1
+                        and dec_bt is not None
+                        and dec_bt.shape[1] >= self._quest_state.k_budget
+                        and attn_metadata.decode_max_seq_len
+                        <= 1088 * self._quest_state.page_size
+                    ):
+                        dec_bt, dec_lens = self._quest_state.select_compact(
+                            decode_query, dec_bt, dec_lens
+                        )
                     output_unreshape = flash_attn_with_kvcache(
                         q=decode_query,
                         k_cache=key_cache,
                         v_cache=value_cache,
-                        block_table=attn_metadata.decode_block_table,
-                        cache_seqlens=attn_metadata.decode_seq_lens,
+                        block_table=dec_bt,
+                        cache_seqlens=dec_lens,
                         softmax_scale=self.scale,
                         causal=True,
                         window_size=self.sliding_window,

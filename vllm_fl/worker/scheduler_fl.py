@@ -137,7 +137,10 @@ class _MTPStructuredOutputManager:
 
 
 class AsyncSchedulerFL(_AsyncScheduler):
-    """vLLM async scheduler with plugin-owned MTP xGrammar batching."""
+    """vLLM async scheduler with plugin-owned MTP xGrammar batching and
+    multi-signal adaptive prefill token budget (prompt length + queue/decode
+    pressure + KV cache usage safety valve).
+    """
 
     def __init__(self, *args, **kwargs):
         vllm_config = kwargs.get("vllm_config")
@@ -157,22 +160,68 @@ class AsyncSchedulerFL(_AsyncScheduler):
             self, "max_num_scheduled_tokens", None
         )
 
+    def _compute_adaptive_budget(self, base_budget: int) -> int:
+        # 1. Inspect active running decode/prefill requests
+        n_decode = 0
+        max_prompt = 0
+        for req in self.running:
+            prompt_len = getattr(req, "num_prompt_tokens", 0) or 0
+            computed = getattr(req, "num_computed_tokens", 0) or 0
+            if computed < prompt_len:
+                if prompt_len > max_prompt:
+                    max_prompt = prompt_len
+            else:
+                n_decode += 1
+
+        # 2. Peek first few waiting requests (O(1))
+        n_waiting = len(self.waiting) if self.waiting is not None else 0
+        if n_waiting > 0:
+            try:
+                checked = 0
+                for req in self.waiting:
+                    prompt_len = getattr(req, "num_prompt_tokens", 0) or 0
+                    if prompt_len > max_prompt:
+                        max_prompt = prompt_len
+                    checked += 1
+                    if checked >= 4:
+                        break
+            except Exception:
+                pass
+
+        # Pure decode step: no prefill work pending
+        if max_prompt == 0:
+            return base_budget
+
+        # 3. Multi-signal budget selection (prompt length + decode/queue pressure)
+        if max_prompt > 4096:
+            # Long context (e.g. 16K): open full ceiling to saturate Prefill/Mixed & cut TTFT
+            target = base_budget
+        elif max_prompt > 2048:
+            # Medium context (e.g. 4K): 4096 on ramp-up/deep queue, 2048 under high decode + shallow queue
+            if n_decode < 16 or n_waiting >= 16:
+                target = min(base_budget, 4096)
+            else:
+                target = min(base_budget, 2048)
+        else:
+            # Short context (<= 2K): keep compact for minimal TTFT & ITL
+            target = min(base_budget, 2048)
+
+        # 4. KV cache high-watermark safety valve (prevent OOM / preemption)
+        kv_usage = float(getattr(self.kv_cache_manager, "usage", 0.0) or 0.0)
+        if kv_usage >= 0.97:
+            target = min(target, 2048)
+        elif kv_usage >= 0.95:
+            target = min(target, 4096)
+
+        min_decode_floor = max(len(self.running), 1)
+        return min(max(target, min_decode_floor), base_budget)
+
     def schedule(self, *args, **kwargs):
         base_budget = self._base_max_num_scheduled_tokens
         if base_budget is None or base_budget <= 2048:
             return super().schedule(*args, **kwargs)
 
-        kv_usage = float(getattr(self.kv_cache_manager, "usage", 0.0) or 0.0)
-        if kv_usage >= 0.97:
-            step_budget = min(base_budget, 2048)
-        elif kv_usage >= 0.95:
-            step_budget = min(base_budget, 4096)
-        else:
-            step_budget = base_budget
-
-        min_decode_floor = max(len(self.running), 1)
-        step_budget = min(max(step_budget, min_decode_floor), base_budget)
-
+        step_budget = self._compute_adaptive_budget(base_budget)
         self.max_num_scheduled_tokens = step_budget
         try:
             return super().schedule(*args, **kwargs)
