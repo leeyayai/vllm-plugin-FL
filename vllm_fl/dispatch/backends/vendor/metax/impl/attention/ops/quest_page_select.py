@@ -25,6 +25,10 @@ def is_quest_enabled() -> bool:
     return os.environ.get("VLLM_FL_QUEST_SPARSE", "1").strip() not in ("0", "false", "False")
 
 
+def is_prefill_sparse_enabled() -> bool:
+    return os.environ.get("VLLM_FL_PREFILL_SPARSE", "1").strip() not in ("0", "false", "False")
+
+
 def parse_layer_idx(layer: torch.nn.Module | None, fallback_idx: int) -> int:
     if layer is not None:
         name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None) or ""
@@ -361,6 +365,10 @@ class QuestPageSummaryState:
         self._page_valid = torch.zeros((num_blocks,), dtype=torch.int8, device=device)
         self._block_max_off = torch.full((num_blocks,), -1, dtype=torch.int32, device=device)
         self._workspaces: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        # Chunk-2+ prefill prefix budget (half of decode k_budget: L6-23 -> 128p/2K, L24-41 -> 64p/1K)
+        self.prefill_prefix_budget = 128 if self.k_budget >= 256 else 64
+        self.prefill_local_pages = 32 if self.prefill_prefix_budget >= 128 else 16
+        self._prefill_cu_k = torch.zeros((2,), dtype=torch.int32, device=device)
 
     def update(
         self,
@@ -452,3 +460,85 @@ class QuestPageSummaryState:
             num_warps=4,
         )
         return compact_bt, compact_lens
+
+    def select_prefill_prefix_compact(
+        self,
+        prefill_query: torch.Tensor,   # [q_len, H_Q, D] or [q_len, H_Q * D] bf16
+        prefill_bt: torch.Tensor,      # [1, max_bt_pages] int32
+        q_len: int,
+        k_len: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+        """Compact ONLY pure-prefix pages (0 .. floor(prefix_len/16)-1) on long Chunk-2+ prefill.
+        Preserves any shared boundary page and ALL current-chunk pages intact so causal=True
+        bottom-right alignment remains 100% exact. Uses static P_pad=512/1024 to avoid any
+        FlagGems dynamic-shape recompilation."""
+        prefix_len = k_len - q_len
+        if prefix_len < 4096 or q_len < 32:
+            return None
+        page_sz = self.page_size
+        n_pure_prefix = prefix_len // page_sz
+        k_prefix = self.prefill_prefix_budget
+        if n_pure_prefix <= k_prefix + 32:
+            return None
+        n_total_pages = (k_len + page_sz - 1) // page_sz
+        if prefill_bt.shape[1] < n_total_pages:
+            return None
+
+        device = prefill_query.device
+        H_KV = self.k_min.shape[1]
+        D = self.k_min.shape[2]
+        q2d = prefill_query.view(q_len, -1, D)
+        H_Q = q2d.shape[1]
+        GQA = H_Q // H_KV
+
+        # Sample 32 static representative queries (16 uniform + 16 tail) -> [32, H_KV, GQA, D]
+        n_unif = 16
+        n_tail = 16
+        step = max(1, (q_len - n_tail) // n_unif)
+        unif_idx = torch.arange(n_unif, dtype=torch.long, device=device) * step
+        tail_idx = torch.arange(q_len - n_tail, q_len, dtype=torch.long, device=device)
+        rep_idx = torch.cat([unif_idx, tail_idx], dim=0)  # static [32]
+        q_rep = q2d.index_select(0, rep_idx).view(32, H_KV, GQA, D)
+
+        # Static power-of-2 prefix buffer P_pad (512 or 1024) -> ZERO FlagGems recompile
+        p_pad = 512 if n_pure_prefix <= 512 else (1024 if n_pure_prefix <= 1024 else 1 << (n_pure_prefix - 1).bit_length())
+        pref_blks = torch.zeros((p_pad,), dtype=torch.long, device=device)
+        pref_blks[:n_pure_prefix] = prefill_bt[0, :n_pure_prefix].to(torch.long)
+
+        kmin_p = self.k_min.index_select(0, pref_blks)  # [p_pad, H_KV, D] bf16
+        kmax_p = self.k_max.index_select(0, pref_blks)  # [p_pad, H_KV, D] bf16
+
+        scores: torch.Tensor | None = None
+        zero_bf16 = torch.zeros((), dtype=torch.bfloat16, device=device)
+        for h in range(H_KV):
+            qh = q_rep[:, h].reshape(32 * GQA, D)
+            qp = torch.maximum(qh, zero_bf16).contiguous()
+            qn = torch.minimum(qh, zero_bf16).contiguous()
+            kmax_h = kmax_p[:, h].transpose(0, 1).contiguous()
+            kmin_h = kmin_p[:, h].transpose(0, 1).contiguous()
+            ub = (torch.mm(qp, kmax_h) + torch.mm(qn, kmin_h)).amax(dim=0)  # [p_pad]
+            scores = ub if scores is None else torch.maximum(scores, ub)
+        scores = scores.to(torch.float32)
+
+        # Pin unvalidated pages (1e19), Sink (4p), and Boundary-Local (16/32p) (1e20)
+        valid_p = self._page_valid.index_select(0, pref_blks) != 0
+        scores = torch.where(valid_p, scores, torch.full((p_pad,), 1e19, dtype=torch.float32, device=device))
+        scores[: self.sink_pages] = 1e20
+        scores[n_pure_prefix - self.prefill_local_pages : n_pure_prefix] = 1e20
+        if n_pure_prefix < p_pad:
+            scores[n_pure_prefix:] = float("-inf")
+
+        top_p = torch.topk(scores, k=k_prefix, sorted=False).indices
+        top_p, _ = torch.sort(top_p)
+
+        # Assemble compact [1, k_prefix + n_suffix_pages] block table
+        n_suffix = n_total_pages - n_pure_prefix
+        compact_bt = torch.empty((1, k_prefix + n_suffix), dtype=prefill_bt.dtype, device=device)
+        compact_bt[0, :k_prefix] = prefill_bt[0].index_select(0, top_p)
+        compact_bt[0, k_prefix:] = prefill_bt[0, n_pure_prefix:n_total_pages]
+
+        n_dropped = n_pure_prefix - k_prefix
+        new_k_len = k_len - n_dropped * page_sz
+        self._prefill_cu_k[0] = 0
+        self._prefill_cu_k[1] = new_k_len
+        return compact_bt, self._prefill_cu_k, new_k_len

@@ -208,7 +208,7 @@ def _pyramid_prefill_model_forward(
 ) -> torch.Tensor:
     """Eager forward through LlamaModel using direct MetaX _C ops + kept-only o_proj & MLP."""
     global _PROBE_STEP
-    do_probe = _PROBE_STEP < 3
+    do_probe = False
     if do_probe:
         _PROBE_STEP += 1
         t_qkv = t_attn = t_gather = t_omlp = t_scatter = t_sel = 0.0

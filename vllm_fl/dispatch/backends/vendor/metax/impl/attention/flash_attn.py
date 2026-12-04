@@ -873,21 +873,42 @@ class FlashAttentionImpl(AttentionImpl):
                             (1, 0),
                             value=0,
                         )
+                    pref_q = query[num_decode_tokens:num_actual_tokens]
+                    pref_bt = attn_metadata.prefill_block_table
+                    pref_cu_k = cu_prefix_kv_lens
+                    pref_max_k = attn_metadata.prefill_max_seq_len
+                    if (
+                        self._quest_state is not None
+                        and attn_metadata.num_prefills == 1
+                        and attn_metadata.causal
+                        and pref_bt is not None
+                        and (pref_max_k - attn_metadata.max_query_len) >= 4096
+                    ):
+                        from .ops.quest_page_select import is_prefill_sparse_enabled
+                        if is_prefill_sparse_enabled():
+                            res = self._quest_state.select_prefill_prefix_compact(
+                                pref_q,
+                                pref_bt,
+                                attn_metadata.max_query_len,
+                                pref_max_k,
+                            )
+                            if res is not None:
+                                pref_bt, pref_cu_k, pref_max_k = res
                     flash_attn_varlen_func_out(
-                        q=query[num_decode_tokens:num_actual_tokens],
+                        q=pref_q,
                         k=key_cache,
                         v=value_cache,
                         cu_seqlens_q=attn_metadata.prefill_query_start_loc,
-                        cu_seqlens_k=cu_prefix_kv_lens,
+                        cu_seqlens_k=pref_cu_k,
                         max_seqlen_q=attn_metadata.max_query_len,
-                        max_seqlen_k=attn_metadata.prefill_max_seq_len,
+                        max_seqlen_k=pref_max_k,
                         out=output[num_decode_tokens:num_actual_tokens],
                         softmax_scale=self.scale,
                         causal=attn_metadata.causal,
                         window_size=self.sliding_window,
                         alibi_slopes=self.alibi_slopes,
                         softcap=self.logits_soft_cap,
-                        block_table=attn_metadata.prefill_block_table,
+                        block_table=pref_bt,
                         s_aux=self.sinks,
                     )
                 if attn_metadata.num_decodes > 0:
