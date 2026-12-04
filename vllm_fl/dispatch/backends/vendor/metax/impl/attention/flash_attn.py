@@ -893,7 +893,7 @@ class FlashAttentionImpl(AttentionImpl):
                         and decode_query.ndim == 4
                         and decode_query.shape[1] == 1
                         and dec_bt is not None
-                        and dec_bt.shape[1] >= self._quest_state.k_budget
+                        and dec_bt.shape[1] >= self._quest_state.passthrough_pages
                         and attn_metadata.decode_max_seq_len
                         <= 1088 * self._quest_state.page_size
                     ):
